@@ -610,8 +610,8 @@ pub fn terminate_process(pid: u32) -> Result<(), String> {
 }
 
 pub fn open_file_location(path: &Path) {
-    // /select,chemin : un seul argument, sans guillemets intégrés.
-    let arg = format!("/select,{}", path.display());
+    // /select,"chemin" : un seul argument ; guillemets pour les noms avec virgule.
+    let arg = format!("/select,\"{}\"", path.display());
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("explorer").raw_arg(&arg).spawn();
 }

@@ -566,8 +566,10 @@ impl AppView {
 
     fn select(&mut self, pid: u32) {
         self.selected = Some(pid);
-        self.last_pid = Some(pid);
-        self.save_settings();
+        if self.last_pid != Some(pid) {
+            self.last_pid = Some(pid);
+            self.save_settings();
+        }
         self.detail_view = DetailView::All;
         if let Some(p) = self
             .snapshot
@@ -583,17 +585,19 @@ impl AppView {
     fn request_fingerprint(&mut self, p: &ProcInfo) {
         let Some(exe) = p.exe.clone() else { return };
         let key: CacheKey = (p.pid, p.start_time);
-        if !self.hash_cache.contains_key(&key) && self.hash_pending.insert(key) {
-            let tx = self.hash_tx.clone();
+        let need_hash = !self.hash_cache.contains_key(&key) && self.hash_pending.insert(key);
+        let need_sig = !self.sig_cache.contains_key(&key) && self.sig_pending.insert(key);
+        if need_hash || need_sig {
+            let hash_tx = self.hash_tx.clone();
+            let sig_tx = self.sig_tx.clone();
             let exe_hash = exe.clone();
             std::thread::spawn(move || {
-                let _ = tx.send((key, crate::sha256::file(&exe_hash)));
-            });
-        }
-        if !self.sig_cache.contains_key(&key) && self.sig_pending.insert(key) {
-            let tx = self.sig_tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send((key, crate::signature::verify(&exe)));
+                if need_hash {
+                    let _ = hash_tx.send((key, crate::sha256::file(&exe_hash)));
+                }
+                if need_sig {
+                    let _ = sig_tx.send((key, crate::signature::verify(&exe)));
+                }
             });
         }
     }

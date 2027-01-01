@@ -60,4 +60,4 @@ L'interface se rafraîchit toutes les 200 ms (modifiable dans `settings.txt`). L
 
 ## Licence
 
-MIT. Voir le fichier `LICENSE`. Version actuelle : **0.6.3**.
+MIT. Voir le fichier `LICENSE`. Version actuelle : **0.6.4**.
