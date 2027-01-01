@@ -21,8 +21,21 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             theme::install(cx);
+            let settings = settings::load();
+            let window_bounds = if settings.window_w >= 800 && settings.window_h >= 500 {
+                Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                    origin: gpui_kit::Point::new(gpui_kit::px(0.), gpui_kit::px(0.)),
+                    size: gpui_kit::Size::new(
+                        gpui_kit::px(settings.window_w as f32),
+                        gpui_kit::px(settings.window_h as f32),
+                    ),
+                }))
+            } else {
+                None
+            };
             gpui_kit::open_window(
                 WindowOptions {
+                    window_bounds,
                     titlebar: Some(TitlebarOptions {
                         title: Some("Inspecteur de processus".into()),
                         ..Default::default()

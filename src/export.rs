@@ -207,6 +207,60 @@ pub fn build_txt(
     out
 }
 
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Snapshot complet en CSV : une ligne par processus, puis une par socket.
+pub fn snapshot_csv(snap: &crate::model::Snapshot) -> String {
+    let mut out = String::from("kind,pid,ppid,name,exe,cpu,memory,listen,conn,proto,local_ip,local_port,remote_ip,remote_port,state\n");
+    for p in &snap.processes {
+        out.push_str(&format!(
+            "process,{},{},{},{:.1},{},{},{},{},,,,,,\n",
+            p.pid,
+            p.ppid.map(|v| v.to_string()).unwrap_or_default(),
+            csv_field(&p.name),
+            p.exe
+                .as_ref()
+                .map(|e| csv_field(&e.to_string_lossy()))
+                .unwrap_or_default(),
+            p.cpu,
+            p.memory,
+            p.listen_count,
+            p.conn_count,
+        ));
+    }
+    for s in &snap.sockets {
+        out.push_str(&format!(
+            "socket,{},,,,,,,{}, {},{},{},{},{}\n",
+            s.pid,
+            s.proto,
+            s.local_ip,
+            s.local_port,
+            s.remote_ip.clone().unwrap_or_default(),
+            s.remote_port.map(|v| v.to_string()).unwrap_or_default(),
+            s.state.unwrap_or_default(),
+        ));
+    }
+    out
+}
+
+pub fn write_snapshot_csv(snap: &crate::model::Snapshot) -> Result<PathBuf, String> {
+    let dir = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .parent()
+        .ok_or("chemin de l'exécutable introuvable")?
+        .to_path_buf();
+    let file = dir.join("snapshot.csv");
+    std::fs::write(&file, snapshot_csv(snap))
+        .map_err(|e| format!("écriture {}: {e}", file.display()))?;
+    Ok(file)
+}
+
 pub fn write_export(pid: u32, json: bool, content: &str) -> Result<PathBuf, String> {
     let dir = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -253,6 +307,22 @@ mod tests {
     #[test]
     fn json_escape_quotes_and_newlines() {
         assert_eq!(json_escape("a\"b\nc\\d"), "a\\\"b\\nc\\\\d");
+    }
+
+    #[test]
+    fn snapshot_csv_has_header_and_rows() {
+        let snap = crate::model::Snapshot {
+            taken_at: std::time::SystemTime::now(),
+            processes: vec![proc()],
+            sockets: vec![],
+            services: HashMap::new(),
+            all_services: vec![],
+            is_admin: false,
+            errors: vec![],
+        };
+        let csv = snapshot_csv(&snap);
+        assert!(csv.starts_with("kind,pid,ppid"), "{csv}");
+        assert!(csv.contains("process,42,1,test.exe"), "{csv}");
     }
 
     #[test]

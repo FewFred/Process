@@ -1,14 +1,19 @@
 //! Vérification de signature Authenticode via WinVerifyTrustEx.
-//! `Some(true)` : signature valide. `Some(false)` : présente mais invalide.
 //! `None` : non signé ou vérification impossible.
 
+#[derive(Clone, Debug)]
+pub struct SigInfo {
+    pub valid: bool,
+    pub signer: Option<String>,
+}
+
 #[cfg(windows)]
-pub fn verify(path: &std::path::Path) -> Option<bool> {
+pub fn verify(path: &std::path::Path) -> Option<SigInfo> {
     use windows::core::PCWSTR;
     use windows::Win32::Security::WinTrust::{
         WinVerifyTrustEx, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
         WINTRUST_DATA_REVOCATION_CHECKS, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
     };
 
     let s = path.to_str()?;
@@ -45,11 +50,73 @@ pub fn verify(path: &std::path::Path) -> Option<bool> {
             &mut data,
         )
     };
-    // 0 = valid. Any other code except TRUST_E_NOSIGNATURE (0x800B0109) still means signed.
-    Some(r == 0 || r != 0x800B0109u32 as i32)
+    if r == 0x800B0109u32 as i32 {
+        return None; // TRUST_E_NOSIGNATURE
+    }
+    let signer = if r == 0 && !data.hWVTStateData.is_invalid() {
+        signer_name(data.hWVTStateData)
+    } else {
+        None
+    };
+    // Free the state data.
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    let _ = unsafe {
+        WinVerifyTrustEx(
+            windows::Win32::Foundation::HWND::default(),
+            &mut action,
+            &mut data,
+        )
+    };
+    Some(SigInfo {
+        valid: r == 0,
+        signer,
+    })
+}
+
+#[cfg(windows)]
+fn signer_name(state: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::Security::Cryptography::{
+        CertGetNameStringW, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    };
+    use windows::Win32::Security::WinTrust::{
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
+    };
+    unsafe {
+        let prov = WTHelperProvDataFromStateData(state);
+        if prov.is_null() {
+            return None;
+        }
+        let sgnr = WTHelperGetProvSignerFromChain(prov, 0, false, 0);
+        if sgnr.is_null() {
+            return None;
+        }
+        let cert = WTHelperGetProvCertFromChain(sgnr, 0);
+        if cert.is_null() || (*cert).pCert.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 256];
+        let len = CertGetNameStringW(
+            (*cert).pCert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            None,
+            Some(&mut buf),
+        );
+        if len <= 1 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..(len - 1) as usize])
+            .trim()
+            .to_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
 }
 
 #[cfg(not(windows))]
-pub fn verify(_path: &std::path::Path) -> Option<bool> {
+pub fn verify(_path: &std::path::Path) -> Option<SigInfo> {
     None
 }

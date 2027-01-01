@@ -60,6 +60,33 @@ fn set_threads(_pid: u32, _suspend: bool) -> Result<(), String> {
     Err("non-Windows".to_owned())
 }
 
+/// Descendants (enfants, petits-enfants…) d'un PID, parents d'abord.
+/// Fonction pure, testée.
+pub fn descendants(root: u32, pairs: &[(u32, Option<u32>)]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(p) = frontier.pop() {
+        for (pid, ppid) in pairs {
+            if *ppid == Some(p) && !out.contains(pid) {
+                out.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    out
+}
+
+/// Termine les descendants puis le processus lui-même, dans cet ordre.
+pub fn terminate_tree(root: u32, pairs: &[(u32, Option<u32>)]) -> Result<usize, String> {
+    let mut done = 0;
+    for pid in descendants(root, pairs).into_iter().rev() {
+        crate::collect::terminate_process(pid)?;
+        done += 1;
+    }
+    crate::collect::terminate_process(root)?;
+    Ok(done + 1)
+}
+
 pub fn suspend_process(pid: u32) -> Result<(), String> {
     set_threads(pid, true)
 }
@@ -191,4 +218,25 @@ pub fn service_continue(name: &str) -> Result<(), String> {
             &mut status,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descendants_finds_grandchildren() {
+        let pairs = [
+            (1, Some(0)),
+            (2, Some(1)),
+            (3, Some(2)),
+            (4, Some(1)),
+            (5, Some(99)),
+        ];
+        let d = descendants(1, &pairs);
+        assert_eq!(d.len(), 3);
+        assert!(d.contains(&2) && d.contains(&3) && d.contains(&4));
+        assert!(!d.contains(&5));
+        assert!(descendants(3, &pairs).is_empty());
+    }
 }

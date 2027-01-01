@@ -42,6 +42,7 @@ pub struct SocketInfo {
 pub struct ServiceInfo {
     pub name: String,
     pub display_name: String,
+    pub host_pid: Option<u32>,
     pub description: Option<String>,
     pub state: String, // French
     pub start_type: Option<String>,
@@ -64,6 +65,7 @@ pub struct Snapshot {
     pub processes: Vec<ProcInfo>,
     pub sockets: Vec<SocketInfo>,
     pub services: HashMap<u32, Vec<ServiceInfo>>,
+    pub all_services: Vec<ServiceInfo>,
     pub is_admin: bool,
     pub errors: Vec<String>,
 }

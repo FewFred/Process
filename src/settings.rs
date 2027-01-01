@@ -9,6 +9,10 @@ pub struct Settings {
     pub sort: Option<SortKey>,
     pub filter: Option<ListFilter>,
     pub interval_ms: u32,
+    pub pinned: Vec<u32>,
+    pub last_pid: Option<u32>,
+    pub window_w: u32,
+    pub window_h: u32,
 }
 
 impl Settings {
@@ -28,12 +32,8 @@ fn path() -> Option<PathBuf> {
         .map(|p| p.join("settings.txt"))
 }
 
-pub fn load() -> Settings {
+pub fn parse(text: &str) -> Settings {
     let mut settings = Settings::default();
-    let Some(p) = path() else { return settings };
-    let Ok(text) = fs::read_to_string(p) else {
-        return settings;
-    };
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -49,20 +49,111 @@ pub fn load() -> Settings {
             }
             "sort" => settings.sort = SortKey::parse(value.trim()),
             "interval" => settings.interval_ms = value.trim().parse().unwrap_or(0),
+            "pinned" => {
+                settings.pinned = value
+                    .split(',')
+                    .filter_map(|v| v.trim().parse().ok())
+                    .collect();
+            }
+            "last_pid" => settings.last_pid = value.trim().parse().ok(),
+            "window_w" => settings.window_w = value.trim().parse().unwrap_or(0),
+            "window_h" => settings.window_h = value.trim().parse().unwrap_or(0),
             _ => {}
         }
     }
     settings
 }
 
-pub fn save(dark: bool, sort: SortKey, filter: ListFilter, interval_ms: u32) {
+pub fn load() -> Settings {
+    let Some(p) = path() else {
+        return Settings::default();
+    };
+    fs::read_to_string(p).map(|t| parse(&t)).unwrap_or_default()
+}
+
+pub fn save(
+    dark: bool,
+    sort: SortKey,
+    filter: ListFilter,
+    interval_ms: u32,
+    pinned: &[u32],
+    last_pid: Option<u32>,
+) {
     let Some(p) = path() else { return };
-    let _ = fs::write(
-        p,
-        format!(
-            "dark={dark}\nfilter={}\nsort={}\ninterval={interval_ms}\n",
-            filter.name(),
-            sort.name()
-        ),
+    let mut lines = format!(
+        "dark={dark}\nfilter={}\nsort={}\ninterval={interval_ms}\npinned={}\n",
+        filter.name(),
+        sort.name(),
+        pinned
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
     );
+    if let Some(pid) = last_pid {
+        lines.push_str(&format!("last_pid={pid}\n"));
+    }
+    let _ = fs::write(p, lines);
+}
+
+/// Patch only the window size, preserving the rest of the file.
+pub fn save_window_size(w: u32, h: u32) {
+    let Some(p) = path() else { return };
+    let existing = fs::read_to_string(&p).unwrap_or_default();
+    let mut out = String::new();
+    let mut seen_w = false;
+    let mut seen_h = false;
+    for line in existing.lines() {
+        if line.starts_with("window_w=") {
+            out.push_str(&format!("window_w={w}\n"));
+            seen_w = true;
+        } else if line.starts_with("window_h=") {
+            out.push_str(&format!("window_h={h}\n"));
+            seen_h = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !seen_w {
+        out.push_str(&format!("window_w={w}\n"));
+    }
+    if !seen_h {
+        out.push_str(&format!("window_h={h}\n"));
+    }
+    let _ = fs::write(p, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_keys() {
+        let s = parse(
+            "dark=true\nfilter=conns\nsort=cpu\ninterval=500\npinned=1,42,7\nlast_pid=42\nwindow_w=1280\nwindow_h=800\n",
+        );
+        assert!(s.dark);
+        assert_eq!(s.filter, Some(ListFilter::Conns));
+        assert_eq!(s.sort, Some(SortKey::Cpu));
+        assert_eq!(s.interval(), 500);
+        assert_eq!(s.pinned, vec![1, 42, 7]);
+        assert_eq!(s.last_pid, Some(42));
+        assert_eq!((s.window_w, s.window_h), (1280, 800));
+    }
+
+    #[test]
+    fn interval_floors_at_50() {
+        assert_eq!(parse("interval=10\n").interval(), 200);
+        assert_eq!(parse("").interval(), 200);
+        assert_eq!(parse("interval=50\n").interval(), 50);
+    }
+
+    #[test]
+    fn legacy_only_network_maps_to_network_filter() {
+        assert_eq!(
+            parse("only_network=true\n").filter,
+            Some(ListFilter::Network)
+        );
+    }
 }

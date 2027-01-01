@@ -10,6 +10,11 @@ Liste les processus en temps réel, inspecte leurs détails (identité, mémoire
 - Panneau de détail : identité (avec SHA-256 et signature Authenticode), mémoire et ressources, historique CPU, modules chargés, variables d'environnement, services hébergés, ports en écoute et connexions actives (DNS inverse inclus, agrégation par destination).
 - Actions : terminer (avec confirmation), suspendre/reprendre, changer la priorité, limiter l'affinité CPU, démarrer/arrêter/mettre en pause les services, copier le rapport, exporter `.txt` ou `.json`, ouvrir le dossier de l'exécutable.
 - Pause de la collecte, thème clair / sombre au design warm monochrome, préférences persistées dans `settings.txt` à côté de l'exécutable (thème, tri, filtre, intervalle de rafraîchissement).
+- Vue Services : tous les services (y compris arrêtés) avec démarrage/arrêt, hébergeant et recherche.
+- Filtres réseau fins : port, IP distante et état de socket, combinables avec les seuils CPU/mémoire.
+- « Terminer l'arbre » : tue les descendants puis le processus, avec confirmation. Historique CPU, mémoire et delta disque sur les 20 derniers relevés.
+- Signataire Authenticode affiché quand la signature est valide. Export CSV du snapshot (`snapshot.csv`).
+- Raccourcis : flèches, `1`-`7` vues rapides, `P` pause, focus immédiat sur la liste. Persistance étendue : PID épinglés, dernière sélection, taille de fenêtre.
 - Collecte Win32 et `sysinfo` : tables TCP/UDP, ToolHelp pour les modules, requêtes de version de fichier, configuration des services.
 
 ## Prérequis
@@ -55,4 +60,4 @@ L'interface se rafraîchit toutes les 200 ms (modifiable dans `settings.txt`). L
 
 ## Licence
 
-Voir le dépôt. Version actuelle : **0.4.0**.
+Voir le dépôt. Version actuelle : **0.5.0**.

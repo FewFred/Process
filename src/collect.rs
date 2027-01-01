@@ -113,6 +113,20 @@ fn tcp_state_name(state: u32) -> &'static str {
 }
 
 #[cfg(windows)]
+/// Compte écoute / connexions par PID. Fonction pure, testée.
+pub fn aggregate_counts(sockets: &[SocketInfo]) -> (HashMap<u32, usize>, HashMap<u32, usize>) {
+    let mut listen: HashMap<u32, usize> = HashMap::new();
+    let mut conn: HashMap<u32, usize> = HashMap::new();
+    for s in sockets {
+        if s.is_listen {
+            *listen.entry(s.pid).or_default() += 1;
+        } else {
+            *conn.entry(s.pid).or_default() += 1;
+        }
+    }
+    (listen, conn)
+}
+
 fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -128,6 +142,9 @@ fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
         let buf = fetch_table(|p, size| unsafe {
             GetExtendedTcpTable(p, size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
         });
+        if buf.is_empty() {
+            errors.push("table TCP IPv4 illisible".to_owned());
+        }
         for r in rows_from_buf::<MIB_TCPROW_OWNER_PID>(&buf) {
             let listen = r.dwState == 2;
             out.push(SocketInfo {
@@ -155,6 +172,9 @@ fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
                 0,
             )
         });
+        if buf.is_empty() {
+            errors.push("table TCP IPv6 illisible".to_owned());
+        }
         for r in rows_from_buf::<MIB_TCP6ROW_OWNER_PID>(&buf) {
             let listen = r.dwState == 2;
             out.push(SocketInfo {
@@ -174,6 +194,9 @@ fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
         let buf = fetch_table(|p, size| unsafe {
             GetExtendedUdpTable(p, size, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0)
         });
+        if buf.is_empty() {
+            errors.push("table UDP IPv4 illisible".to_owned());
+        }
         for r in rows_from_buf::<MIB_UDPROW_OWNER_PID>(&buf) {
             out.push(SocketInfo {
                 pid: r.dwOwningPid,
@@ -192,6 +215,9 @@ fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
         let buf = fetch_table(|p, size| unsafe {
             GetExtendedUdpTable(p, size, false, AF_INET6.0 as u32, UDP_TABLE_OWNER_PID, 0)
         });
+        if buf.is_empty() {
+            errors.push("table UDP IPv6 illisible".to_owned());
+        }
         for r in rows_from_buf::<MIB_UDP6ROW_OWNER_PID>(&buf) {
             out.push(SocketInfo {
                 pid: r.dwOwningPid,
@@ -205,7 +231,6 @@ fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
             });
         }
     }
-    let _ = &mut errors;
     (out, errors)
 }
 
@@ -328,8 +353,19 @@ fn query_config(
     )
 }
 
+#[derive(Clone)]
+struct SvcMeta {
+    description: Option<String>,
+    start_type: Option<String>,
+    account: Option<String>,
+    binary_path: Option<String>,
+    dependencies: Vec<String>,
+}
+
 #[cfg(windows)]
-fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32, Vec<ServiceInfo>> {
+fn collect_services(
+    cache: &mut HashMap<String, SvcMeta>,
+) -> (HashMap<u32, Vec<ServiceInfo>>, Vec<ServiceInfo>) {
     use windows::Win32::System::Services::{
         CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, SC_ENUM_PROCESS_INFO,
         SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_STATE_ALL, SERVICE_WIN32,
@@ -342,9 +378,10 @@ fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32,
         )
     } {
         Ok(h) => h,
-        Err(_) => return HashMap::new(),
+        Err(_) => return (HashMap::new(), Vec::new()),
     };
     let mut out: HashMap<u32, Vec<ServiceInfo>> = HashMap::new();
+    let mut all: Vec<ServiceInfo> = Vec::new();
     let mut buf: Vec<u8> = vec![0; 256 * 1024];
     let mut resume = 0u32;
     loop {
@@ -377,27 +414,37 @@ fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32,
             }
             let display = pwstr_to_string(e.lpDisplayName).unwrap_or_else(|| name.clone());
             let pid = e.ServiceStatusProcess.dwProcessId;
-            if pid == 0 {
-                continue; // not running: not hosted in a PID
-            }
-            let description = if let Some(cached) = cache.get(&name) {
-                cached.clone()
+            // Metadata is stable: fetch once per service name.
+            let meta = if let Some(m) = cache.get(&name) {
+                m.clone()
             } else {
-                let d = query_description(scm, &name);
-                cache.insert(name.clone(), d.clone());
-                d
+                let description = query_description(scm, &name);
+                let (start_type, account, binary_path, dependencies) = query_config(scm, &name);
+                let m = SvcMeta {
+                    description,
+                    start_type,
+                    account,
+                    binary_path,
+                    dependencies,
+                };
+                cache.insert(name.clone(), m.clone());
+                m
             };
-            let (start_type, account, binary_path, dependencies) = query_config(scm, &name);
-            out.entry(pid).or_default().push(ServiceInfo {
-                name,
+            let info = ServiceInfo {
+                name: name.clone(),
                 display_name: display,
-                description,
+                host_pid: (pid != 0).then_some(pid),
+                description: meta.description,
                 state: state_fr(e.ServiceStatusProcess.dwCurrentState.0),
-                start_type,
-                account,
-                binary_path,
-                dependencies,
-            });
+                start_type: meta.start_type,
+                account: meta.account,
+                binary_path: meta.binary_path,
+                dependencies: meta.dependencies,
+            };
+            all.push(info.clone());
+            if pid != 0 {
+                out.entry(pid).or_default().push(info);
+            }
         }
         match r {
             Ok(()) => break,
@@ -419,14 +466,19 @@ fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32,
                 .cmp(&b.display_name.to_lowercase())
         });
     }
-    out
+    all.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+    });
+    (out, all)
 }
 
 #[cfg(not(windows))]
 fn collect_services(
-    _cache: &mut HashMap<String, Option<String>>,
-) -> HashMap<u32, Vec<ServiceInfo>> {
-    HashMap::new()
+    _cache: &mut HashMap<String, SvcMeta>,
+) -> (HashMap<u32, Vec<ServiceInfo>>, Vec<ServiceInfo>) {
+    (HashMap::new(), Vec::new())
 }
 
 // ---------- File version ----------
@@ -572,7 +624,7 @@ pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
     let paused_w = paused.clone();
     std::thread::spawn(move || {
         let mut sys = System::new_all();
-        let mut svc_cache: HashMap<String, Option<String>> = HashMap::new();
+        let mut svc_cache: HashMap<String, SvcMeta> = HashMap::new();
         loop {
             // Wait 2 s in slices so Pause takes effect promptly.
             for _ in 0..20 {
@@ -586,16 +638,8 @@ pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
             }
             sys.refresh_all();
             let (sockets, mut errors) = collect_sockets();
-            let services = collect_services(&mut svc_cache);
-            let mut by_pid_listen: HashMap<u32, usize> = HashMap::new();
-            let mut by_pid_conn: HashMap<u32, usize> = HashMap::new();
-            for s in &sockets {
-                if s.is_listen {
-                    *by_pid_listen.entry(s.pid).or_default() += 1;
-                } else {
-                    *by_pid_conn.entry(s.pid).or_default() += 1;
-                }
-            }
+            let (services, all_services) = collect_services(&mut svc_cache);
+            let (by_pid_listen, by_pid_conn) = aggregate_counts(&sockets);
             let mut processes: Vec<ProcInfo> = sys
                 .processes()
                 .values()
@@ -640,6 +684,7 @@ pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
                 processes,
                 sockets,
                 services,
+                all_services,
                 is_admin: is_admin(),
                 errors: std::mem::take(&mut errors),
             };
@@ -653,3 +698,38 @@ pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
 
 #[allow(dead_code)]
 fn _unused(_: &Pid) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sock(pid: u32, listen: bool) -> SocketInfo {
+        SocketInfo {
+            pid,
+            proto: "tcp",
+            local_ip: "127.0.0.1".into(),
+            local_port: 80,
+            remote_ip: None,
+            remote_port: None,
+            state: None,
+            is_listen: listen,
+        }
+    }
+
+    #[test]
+    fn aggregate_counts_separates_listen_and_conn() {
+        let socks = vec![sock(1, true), sock(1, true), sock(1, false), sock(2, false)];
+        let (listen, conn) = aggregate_counts(&socks);
+        assert_eq!(listen.get(&1), Some(&2));
+        assert_eq!(conn.get(&1), Some(&1));
+        assert_eq!(conn.get(&2), Some(&1));
+        assert!(!listen.contains_key(&2));
+    }
+
+    #[test]
+    fn start_type_fr_known_codes() {
+        assert_eq!(start_type_fr(1).as_str(), "Automatique");
+        assert_eq!(start_type_fr(3).as_str(), "Désactivé");
+        assert_eq!(start_type_fr(99).as_str(), "Inconnu");
+    }
+}

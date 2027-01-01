@@ -13,6 +13,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
+      - run: |
+          $hash = (Get-FileHash target/release/process-inspector.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  process-inspector.exe" | Set-Content -NoNewline target/release/process-inspector.exe.sha256
       - uses: softprops/action-gh-release@v2
         with:
-          files: target/release/process-inspector.exe
+          files: |
+            target/release/process-inspector.exe
+            target/release/process-inspector.exe.sha256
