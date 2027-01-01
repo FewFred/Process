@@ -6,7 +6,15 @@ use std::sync::mpsc::Sender;
 pub fn reverse_lookup(ip: IpAddr) -> Option<String> {
     #[cfg(windows)]
     {
-        use windows::Win32::Networking::WinSock::{getnameinfo, socklen_t, SOCKADDR};
+        use std::sync::OnceLock;
+        use windows::Win32::Networking::WinSock::{
+            getnameinfo, socklen_t, WSAStartup, SOCKADDR, WSADATA,
+        };
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(|| unsafe {
+            let mut data = WSADATA::default();
+            let _ = WSAStartup(2, &mut data);
+        });
         let mut addr: [u8; 28] = [0; 28];
         let len: i32 = match ip {
             IpAddr::V4(v4) => {
@@ -89,6 +97,14 @@ pub fn spawn_lookup(ip: IpAddr, tx: Sender<(IpAddr, Option<String>)>) {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    #[ignore]
+    fn probe_reverse_lookup() {
+        let r = reverse_lookup("8.8.8.8".parse().unwrap());
+        println!("8.8.8.8 -> {r:?}");
+        assert!(r.is_some());
+    }
 
     #[test]
     fn public_only() {

@@ -1,13 +1,13 @@
 use std::fs;
 use std::path::PathBuf;
 
-use crate::app::SortKey;
+use crate::app::{ListFilter, SortKey};
 
 #[derive(Default)]
 pub struct Settings {
     pub dark: bool,
     pub sort: Option<SortKey>,
-    pub only_network: bool,
+    pub filter: Option<ListFilter>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -29,7 +29,13 @@ pub fn load() -> Settings {
         };
         match key.trim() {
             "dark" => settings.dark = value.trim() == "true",
-            "only_network" => settings.only_network = value.trim() == "true",
+            "filter" => settings.filter = ListFilter::parse(value.trim()),
+            // Legacy: pre-filter settings used a single network-only flag.
+            "only_network" => {
+                if value.trim() == "true" {
+                    settings.filter = Some(ListFilter::Network);
+                }
+            }
             "sort" => settings.sort = SortKey::parse(value.trim()),
             _ => {}
         }
@@ -37,12 +43,13 @@ pub fn load() -> Settings {
     settings
 }
 
-pub fn save(dark: bool, sort: SortKey, only_network: bool) {
+pub fn save(dark: bool, sort: SortKey, filter: ListFilter) {
     let Some(p) = path() else { return };
     let _ = fs::write(
         p,
         format!(
-            "dark={dark}\nonly_network={only_network}\nsort={}\n",
+            "dark={dark}\nfilter={}\nsort={}\n",
+            filter.name(),
             sort.name()
         ),
     );

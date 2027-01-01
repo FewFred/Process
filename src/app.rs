@@ -8,7 +8,6 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::Styled as _;
@@ -23,6 +22,95 @@ use crate::dns;
 use crate::model::{fmt_mem, FileVersion, ProcInfo, ProcessDetail, Snapshot, SocketInfo};
 use crate::ports;
 use crate::report;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListFilter {
+    All,
+    Network,
+    Listen,
+    Conns,
+    Denied,
+}
+
+impl ListFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Tous",
+            Self::Network => "Réseau",
+            Self::Listen => "Écoute",
+            Self::Conns => "Connexions",
+            Self::Denied => "Refusés",
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Network => "network",
+            Self::Listen => "listen",
+            Self::Conns => "conns",
+            Self::Denied => "denied",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(Self::All),
+            "network" => Some(Self::Network),
+            "listen" => Some(Self::Listen),
+            "conns" => Some(Self::Conns),
+            "denied" => Some(Self::Denied),
+            _ => None,
+        }
+    }
+
+    fn matches(self, p: &ProcInfo) -> bool {
+        match self {
+            Self::All => true,
+            Self::Network => p.listen_count + p.conn_count > 0,
+            Self::Listen => p.listen_count > 0,
+            Self::Conns => p.conn_count > 0,
+            Self::Denied => p.access_denied,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailView {
+    All,
+    Identity,
+    Memory,
+    Modules,
+    Services,
+    Conns,
+    Listen,
+}
+
+impl DetailView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Tout",
+            Self::Identity => "Identité",
+            Self::Memory => "Mémoire",
+            Self::Modules => "Modules",
+            Self::Services => "Services",
+            Self::Conns => "Connexions",
+            Self::Listen => "Écoute",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::All => "view-all",
+            Self::Identity => "view-identity",
+            Self::Memory => "view-memory",
+            Self::Modules => "view-modules",
+            Self::Services => "view-services",
+            Self::Conns => "view-conns",
+            Self::Listen => "view-listen",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SortKey {
@@ -95,8 +183,9 @@ pub struct AppView {
     module_search: Entity<InputState>,
     query: String,
     module_query: String,
-    only_network: bool,
+    filter: ListFilter,
     sort: SortKey,
+    detail_view: DetailView,
     selected: Option<u32>,
     dns_rx: Receiver<(IpAddr, Option<String>)>,
     dns_tx: std::sync::mpsc::Sender<(IpAddr, Option<String>)>,
@@ -165,7 +254,7 @@ impl AppView {
             module_search,
             query: String::new(),
             module_query: String::new(),
-            only_network: settings.only_network,
+            filter: settings.filter.unwrap_or(ListFilter::All),
             sort: settings.sort.unwrap_or(SortKey::Name),
             selected: None,
             dns_rx,
@@ -180,6 +269,7 @@ impl AppView {
             detail_tx,
             detail_cache: HashMap::new(),
             detail_pending: HashSet::new(),
+            detail_view: DetailView::All,
             dark: settings.dark,
             _subscriptions: subscriptions,
             _poll: poll,
@@ -251,6 +341,7 @@ impl AppView {
 
     fn select(&mut self, pid: u32) {
         self.selected = Some(pid);
+        self.detail_view = DetailView::All;
         if let Some(p) = self
             .snapshot
             .as_ref()
@@ -265,11 +356,11 @@ impl AppView {
         let Some(snap) = &self.snapshot else {
             return Vec::new();
         };
-        filter_sort(&snap.processes, &self.query, self.only_network, self.sort)
+        filter_sort(&snap.processes, &self.query, self.filter, self.sort)
     }
 
     fn save_settings(&self) {
-        crate::settings::save(self.dark, self.sort, self.only_network);
+        crate::settings::save(self.dark, self.sort, self.filter);
     }
 
     fn sockets_for(&self, pid: u32) -> Vec<SocketInfo> {
@@ -542,15 +633,40 @@ impl AppView {
                             .child(sort_row),
                     )
                     .child(
-                        Switch::new("network-only")
-                            .small()
-                            .label("Réseau uniquement")
-                            .checked(self.only_network)
-                            .on_change(cx.listener(|this, next, _, cx| {
-                                this.only_network = *next;
-                                this.save_settings();
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .flex_wrap()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Filtre"),
+                            )
+                            .children(
+                                [
+                                    ListFilter::All,
+                                    ListFilter::Network,
+                                    ListFilter::Listen,
+                                    ListFilter::Conns,
+                                    ListFilter::Denied,
+                                ]
+                                .into_iter()
+                                .map(|f| {
+                                    Button::new(format!("filter-{}", f.name()))
+                                        .small()
+                                        .selected(self.filter == f)
+                                        .label(f.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.filter = f;
+                                            this.save_settings();
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                }),
+                            ),
                     ),
             )
             .child(list)
@@ -811,6 +927,41 @@ impl AppView {
         }
         body = body.child(actions);
 
+        // Accès rapide : une vue par section, sans défilement.
+        let mut quick = div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .flex_wrap()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Accès rapide"),
+            );
+        for view in [
+            DetailView::All,
+            DetailView::Identity,
+            DetailView::Memory,
+            DetailView::Modules,
+            DetailView::Services,
+            DetailView::Conns,
+            DetailView::Listen,
+        ] {
+            quick = quick.child(
+                Button::new(view.id())
+                    .small()
+                    .selected(self.detail_view == view)
+                    .label(view.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.detail_view = view;
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(quick);
+
         // Identité
         let mut identity = DescriptionList::new()
             .columns(2)
@@ -859,7 +1010,9 @@ impl AppView {
                 );
             }
         }
-        body = body.child(section("Identité", cx).child(identity));
+        if matches!(self.detail_view, DetailView::All | DetailView::Identity) {
+            body = body.child(section("Identité", cx).child(identity));
+        }
 
         // Mémoire et ressources
         let mut rows: Vec<(&str, String)> = vec![
@@ -932,7 +1085,9 @@ impl AppView {
                     .child(err.clone()),
             );
         }
-        body = body.child(memory_section);
+        if matches!(self.detail_view, DetailView::All | DetailView::Memory) {
+            body = body.child(memory_section);
+        }
 
         // Modules
         let mut modules_section = section(
@@ -953,7 +1108,9 @@ impl AppView {
                     .text_color(cx.theme().muted_foreground)
                     .child("Lecture des modules en cours…"),
             );
-            body = body.child(modules_section);
+            if matches!(self.detail_view, DetailView::All | DetailView::Modules) {
+                body = body.child(modules_section);
+            }
             // Continue to services/network below.
             return self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns);
         };
@@ -964,7 +1121,9 @@ impl AppView {
                     .text_color(cx.theme().muted_foreground)
                     .child("Aucun module détecté."),
             );
-            body = body.child(modules_section);
+            if matches!(self.detail_view, DetailView::All | DetailView::Modules) {
+                body = body.child(modules_section);
+            }
             return self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns);
         }
         let total: u32 = d.modules.iter().map(|m| m.size).sum();
@@ -1014,10 +1173,12 @@ impl AppView {
         }
         modules_section =
             modules_section.child(div().h_96().overflow_y_scrollbar().child(module_rows));
-        body = body.child(modules_section);
+        if matches!(self.detail_view, DetailView::All | DetailView::Modules) {
+            body = body.child(modules_section);
+        }
 
         // Environnement
-        if !p.environ.is_empty() {
+        if self.detail_view == DetailView::All && !p.environ.is_empty() {
             let mut env_rows = div().flex().flex_col().gap_1();
             for line in &p.environ {
                 env_rows = env_rows.child(
@@ -1092,121 +1253,163 @@ impl AppView {
             }
             services_section = services_section.child(row);
         }
-        body = body.child(services_section);
+        if matches!(self.detail_view, DetailView::All | DetailView::Services) {
+            body = body.child(services_section);
+        }
 
         // Réseau
-        let mut network = section(format!("Réseau · {}", sockets.len()), cx);
-        if sockets.is_empty() {
-            network = network.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Aucune activité réseau détectée."),
-            );
-        } else {
-            if !listens.is_empty() {
+        if matches!(
+            self.detail_view,
+            DetailView::All | DetailView::Conns | DetailView::Listen
+        ) {
+            let mut network = section(format!("Réseau · {}", sockets.len()), cx);
+            if sockets.is_empty() {
                 network = network.child(
                     div()
                         .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Ports en écoute"),
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Aucune activité réseau détectée."),
                 );
-                for s in listens {
-                    let mut card = div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .child(pill(
-                                    format!("{} / {}", s.local_port, s.proto.to_uppercase()),
-                                    cx,
-                                ))
-                                .child(div().text_sm().child(s.local_ip.clone()))
-                                .child(pill(
-                                    if s.proto == "udp" {
-                                        "UDP lié"
-                                    } else {
-                                        "Écoute"
-                                    }
-                                    .to_string(),
-                                    cx,
-                                )),
-                        );
-                    if let Some(info) = ports::lookup(s.local_port, s.proto) {
-                        card = card.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{} — {}", info.name, info.role)),
-                        );
-                    } else {
-                        card = card.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Port non répertorié."),
-                        );
+            } else {
+                if matches!(self.detail_view, DetailView::All | DetailView::Listen)
+                    && !listens.is_empty()
+                {
+                    network = network.child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Ports en écoute"),
+                    );
+                    for s in listens {
+                        let mut card = div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(pill(
+                                        format!("{} / {}", s.local_port, s.proto.to_uppercase()),
+                                        cx,
+                                    ))
+                                    .child(div().text_sm().child(s.local_ip.clone()))
+                                    .child(pill(
+                                        if s.proto == "udp" {
+                                            "UDP lié"
+                                        } else {
+                                            "Écoute"
+                                        }
+                                        .to_string(),
+                                        cx,
+                                    )),
+                            );
+                        if let Some(info) = ports::lookup(s.local_port, s.proto) {
+                            card = card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} — {}", info.name, info.role)),
+                            );
+                        } else {
+                            card = card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Port non répertorié."),
+                            );
+                        }
+                        network = network.child(card);
                     }
-                    network = network.child(card);
                 }
-            }
-            if !conns.is_empty() {
-                network = network.child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Connexions actives"),
-                );
-                for s in conns {
-                    let card = div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .rounded(cx.theme().radius)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .child(div().text_sm().child(format!(
+                if matches!(self.detail_view, DetailView::All | DetailView::Conns)
+                    && !conns.is_empty()
+                {
+                    network = network.child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Connexions actives"),
+                    );
+                    for s in conns {
+                        let remote_addr = s
+                            .remote_ip
+                            .as_deref()
+                            .and_then(|ip| ip.parse::<IpAddr>().ok());
+                        let host =
+                            remote_addr.and_then(|a| self.dns_cache.get(&a).cloned().flatten());
+                        let resolving = remote_addr
+                            .is_some_and(|a| dns::is_public_ip(a) && self.dns_pending.contains(&a));
+                        let mut header = div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().text_sm().child(match &host {
+                                Some(h) => format!(
+                                    "{h} · {} → {}:{}",
+                                    s.local_port,
+                                    s.remote_ip.as_deref().unwrap_or("?"),
+                                    s.remote_port.unwrap_or(0)
+                                ),
+                                None => format!(
                                     "{} → {}:{}",
                                     s.local_port,
                                     s.remote_ip.as_deref().unwrap_or("?"),
                                     s.remote_port.unwrap_or(0)
-                                )))
-                                .when_some(s.state, |this, state| {
-                                    this.child(pill(
-                                        crate::model::state_fr(Some(state)).to_string(),
-                                        cx,
-                                    ))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(report::describe_conn(s, &self.dns_cache)),
-                        );
-                    network = network.child(card);
+                                ),
+                            }));
+                        if resolving {
+                            header = header.child(pill("Résolution…".to_string(), cx));
+                        }
+                        header = header.when_some(s.state, |this, state| {
+                            this.child(pill(crate::model::state_fr(Some(state)).to_string(), cx))
+                        });
+                        let card = div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(cx.theme().radius)
+                            .child(header)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(report::describe_conn(s, &self.dns_cache)),
+                            );
+                        network = network.child(card);
+                    }
                 }
             }
+            if matches!(self.detail_view, DetailView::Conns) && conns.is_empty() {
+                network = network.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Aucune connexion active."),
+                );
+            }
+            if matches!(self.detail_view, DetailView::Listen) && listens.is_empty() {
+                network = network.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Aucun port en écoute."),
+                );
+            }
+            body = body.child(network);
         }
-        body = body.child(network);
 
         div()
             .flex_1()
@@ -1287,14 +1490,14 @@ impl Render for AppView {
 fn filter_sort(
     processes: &[ProcInfo],
     query: &str,
-    only_network: bool,
+    filter: ListFilter,
     sort: SortKey,
 ) -> Vec<ProcInfo> {
     let q = query.trim().to_lowercase();
     let mut v: Vec<ProcInfo> = processes
         .iter()
         .filter(|p| {
-            if only_network && p.listen_count + p.conn_count == 0 {
+            if !filter.matches(p) {
                 return false;
             }
             q.is_empty()
@@ -1360,26 +1563,35 @@ mod tests {
 
     #[test]
     fn query_matches_name_pid_and_path() {
-        assert_eq!(filter_sort(&sample(), "a", false, SortKey::Name).len(), 1);
-        assert_eq!(filter_sort(&sample(), "30", false, SortKey::Name).len(), 1);
         assert_eq!(
-            filter_sort(&sample(), "c:\\", false, SortKey::Name).len(),
+            filter_sort(&sample(), "a", ListFilter::All, SortKey::Name).len(),
+            1
+        );
+        assert_eq!(
+            filter_sort(&sample(), "30", ListFilter::All, SortKey::Name).len(),
+            1
+        );
+        assert_eq!(
+            filter_sort(&sample(), "c:\\", ListFilter::All, SortKey::Name).len(),
             3
         );
-        assert!(filter_sort(&sample(), "zzz", false, SortKey::Name).is_empty());
+        assert!(filter_sort(&sample(), "zzz", ListFilter::All, SortKey::Name).is_empty());
     }
 
     #[test]
-    fn only_network_drops_silent_processes() {
-        let v = filter_sort(&sample(), "", true, SortKey::Name);
-        assert_eq!(v.len(), 2);
-        assert!(v.iter().all(|p| p.listen_count + p.conn_count > 0));
+    fn filters_drop_non_matching_processes() {
+        let count = |f: ListFilter| filter_sort(&sample(), "", f, SortKey::Name).len();
+        assert_eq!(count(ListFilter::All), 3);
+        assert_eq!(count(ListFilter::Network), 2);
+        assert_eq!(count(ListFilter::Listen), 1);
+        assert_eq!(count(ListFilter::Conns), 2);
+        assert_eq!(count(ListFilter::Denied), 0);
     }
 
     #[test]
     fn sorts() {
         let pids = |sort: SortKey| -> Vec<u32> {
-            filter_sort(&sample(), "", false, sort)
+            filter_sort(&sample(), "", ListFilter::All, sort)
                 .iter()
                 .map(|p| p.pid)
                 .collect()
