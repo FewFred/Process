@@ -8,6 +8,17 @@ pub struct Settings {
     pub dark: bool,
     pub sort: Option<SortKey>,
     pub filter: Option<ListFilter>,
+    pub interval_ms: u32,
+}
+
+impl Settings {
+    pub fn interval(&self) -> u32 {
+        if self.interval_ms >= 50 {
+            self.interval_ms
+        } else {
+            200
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -37,18 +48,19 @@ pub fn load() -> Settings {
                 }
             }
             "sort" => settings.sort = SortKey::parse(value.trim()),
+            "interval" => settings.interval_ms = value.trim().parse().unwrap_or(0),
             _ => {}
         }
     }
     settings
 }
 
-pub fn save(dark: bool, sort: SortKey, filter: ListFilter) {
+pub fn save(dark: bool, sort: SortKey, filter: ListFilter, interval_ms: u32) {
     let Some(p) = path() else { return };
     let _ = fs::write(
         p,
         format!(
-            "dark={dark}\nfilter={}\nsort={}\n",
+            "dark={dark}\nfilter={}\nsort={}\ninterval={interval_ms}\n",
             filter.name(),
             sort.name()
         ),

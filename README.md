@@ -6,11 +6,11 @@ Liste les processus en temps réel, inspecte leurs détails (identité, mémoire
 
 ## Fonctionnalités
 
-- Liste des processus avec recherche (nom, PID, chemin), tri (nom, PID, CPU, mémoire, écoute) et filtre « réseau uniquement ».
-- Panneau de détail : identité, mémoire et ressources, modules chargés, variables d'environnement, services hébergés, ports en écoute et connexions actives (DNS inverse inclus).
-- Actions : terminer un processus (avec confirmation), copier le rapport, ouvrir le dossier de l'exécutable.
-- Pause de la collecte, thème clair / sombre au design warm monochrome.
-- Collecte Win32 et `sysinfo` : tables TCP/UDP, ToolHelp pour les modules, requêtes de version de fichier.
+- Liste des processus avec recherche (nom, PID, chemin, ligne de commande), tri (nom, PID, CPU, mémoire, écoute), filtres (tous, réseau, écoute, connexions, refusés) et seuils CPU / mémoire. Arbre parent/enfants par indentation.
+- Panneau de détail : identité (avec SHA-256 et signature Authenticode), mémoire et ressources, historique CPU, modules chargés, variables d'environnement, services hébergés, ports en écoute et connexions actives (DNS inverse inclus, agrégation par destination).
+- Actions : terminer (avec confirmation), suspendre/reprendre, changer la priorité, limiter l'affinité CPU, démarrer/arrêter/mettre en pause les services, copier le rapport, exporter `.txt` ou `.json`, ouvrir le dossier de l'exécutable.
+- Pause de la collecte, thème clair / sombre au design warm monochrome, préférences persistées dans `settings.txt` à côté de l'exécutable (thème, tri, filtre, intervalle de rafraîchissement).
+- Collecte Win32 et `sysinfo` : tables TCP/UDP, ToolHelp pour les modules, requêtes de version de fichier, configuration des services.
 
 ## Prérequis
 
@@ -31,7 +31,7 @@ Le binaire se trouve dans `target/release/process-inspector.exe` (icône embarqu
 target\release\process-inspector.exe
 ```
 
-L'interface se rafraîchit toutes les 200 ms. Les droits administrateur donnent accès aux processus protégés.
+L'interface se rafraîchit toutes les 200 ms (modifiable dans `settings.txt`). Les droits administrateur donnent accès aux processus protégés et aux actions sur les services.
 
 ## Structure
 
@@ -40,14 +40,19 @@ L'interface se rafraîchit toutes les 200 ms. Les droits administrateur donnent 
 | `src/main.rs` | Bootstrap GPUI Kit |
 | `src/app.rs` | Interface (liste, recherche, détail, actions) |
 | `src/collect.rs` | Worker de collecte Win32 / `sysinfo` |
+| `src/control.rs` | Actions : suspension, priorité, affinité, services |
 | `src/detail.rs` | Modules, threads, mémoire d'un processus |
 | `src/dns.rs` | Résolution DNS inverse |
+| `src/export.rs` | Export du rapport `.txt` / `.json` |
 | `src/ports.rs` | Base de ports connus |
 | `src/report.rs` | Construction du rapport |
+| `src/sha256.rs` | Empreinte SHA-256 (sans dépendance) |
+| `src/signature.rs` | Vérification Authenticode |
 | `src/model.rs` | Modèles de données |
+| `src/settings.rs` | Préférences persistées |
 | `src/theme.rs` | Thème clair / sombre |
 | `build.rs`, `assets/` | Icône embarquée |
 
 ## Licence
 
-Voir le dépôt. Version actuelle : **0.1.0**.
+Voir le dépôt. Version actuelle : **0.4.0**.

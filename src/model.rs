@@ -44,6 +44,10 @@ pub struct ServiceInfo {
     pub display_name: String,
     pub description: Option<String>,
     pub state: String, // French
+    pub start_type: Option<String>,
+    pub account: Option<String>,
+    pub binary_path: Option<String>,
+    pub dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
@@ -164,6 +164,19 @@ impl SortKey {
     }
 }
 
+fn depth_of(pid: u32, parents: &HashMap<u32, Option<u32>>) -> usize {
+    let mut depth = 0;
+    let mut cur = parents.get(&pid).copied().flatten();
+    while let Some(ppid) = cur {
+        depth += 1;
+        if depth >= 6 {
+            break;
+        }
+        cur = parents.get(&ppid).copied().flatten();
+    }
+    depth
+}
+
 fn shorten(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_owned()
@@ -181,8 +194,12 @@ pub struct AppView {
     snapshot: Option<Snapshot>,
     search: Entity<InputState>,
     module_search: Entity<InputState>,
+    cpu_min_input: Entity<InputState>,
+    mem_min_input: Entity<InputState>,
     query: String,
     module_query: String,
+    cpu_min: f32,
+    mem_min_mb: u64,
     filter: ListFilter,
     sort: SortKey,
     detail_view: DetailView,
@@ -199,6 +216,18 @@ pub struct AppView {
     detail_tx: std::sync::mpsc::Sender<(u32, ProcessDetail)>,
     detail_cache: HashMap<u32, ProcessDetail>,
     detail_pending: HashSet<u32>,
+    hash_rx: Receiver<(u32, Option<String>)>,
+    hash_tx: std::sync::mpsc::Sender<(u32, Option<String>)>,
+    hash_cache: HashMap<u32, Option<String>>,
+    hash_pending: HashSet<u32>,
+    sig_rx: Receiver<(u32, Option<bool>)>,
+    sig_tx: std::sync::mpsc::Sender<(u32, Option<bool>)>,
+    sig_cache: HashMap<u32, Option<bool>>,
+    sig_pending: HashSet<u32>,
+    suspended: HashSet<u32>,
+    history: HashMap<u32, Vec<(f32, u64)>>,
+    last_taken: Option<SystemTime>,
+    interval_ms: u32,
     dark: bool,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
@@ -207,16 +236,21 @@ pub struct AppView {
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = crate::settings::load();
+        let interval = Duration::from_millis(settings.interval() as u64);
         let (worker, rx) = collect::spawn_worker();
         let (dns_tx, dns_rx) = mpsc::channel();
         let (version_tx, version_rx) = mpsc::channel();
         let (detail_tx, detail_rx) = mpsc::channel();
+        let (hash_tx, hash_rx) = mpsc::channel();
+        let (sig_tx, sig_rx) = mpsc::channel();
 
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Rechercher un nom, un PID, un chemin…")
         });
         let module_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer une DLL ou un chemin…"));
+        let cpu_min_input = cx.new(|cx| InputState::new(window, cx).placeholder("CPU ≥ %"));
+        let mem_min_input = cx.new(|cx| InputState::new(window, cx).placeholder("Mémoire ≥ Mo"));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -235,11 +269,31 @@ impl AppView {
                 }
             }),
         );
+        subscriptions.push(
+            cx.subscribe_in(&cpu_min_input, window, |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.cpu_min = state
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .replace(',', ".")
+                        .parse()
+                        .unwrap_or(0.0);
+                    cx.notify();
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe_in(&mem_min_input, window, |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.mem_min_mb = state.read(cx).value().trim().parse().unwrap_or(0);
+                    cx.notify();
+                }
+            }),
+        );
 
         let poll = cx.spawn(async move |this, cx: &mut AsyncApp| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
+            cx.background_executor().timer(interval).await;
             let _ = this.update(cx, |this, cx| {
                 this.drain();
                 cx.notify();
@@ -252,8 +306,12 @@ impl AppView {
             snapshot: None,
             search,
             module_search,
+            cpu_min_input,
+            mem_min_input,
             query: String::new(),
             module_query: String::new(),
+            cpu_min: 0.0,
+            mem_min_mb: 0,
             filter: settings.filter.unwrap_or(ListFilter::All),
             sort: settings.sort.unwrap_or(SortKey::Name),
             selected: None,
@@ -269,6 +327,18 @@ impl AppView {
             detail_tx,
             detail_cache: HashMap::new(),
             detail_pending: HashSet::new(),
+            hash_rx,
+            hash_tx,
+            hash_cache: HashMap::new(),
+            hash_pending: HashSet::new(),
+            sig_rx,
+            sig_tx,
+            sig_cache: HashMap::new(),
+            sig_pending: HashSet::new(),
+            suspended: HashSet::new(),
+            history: HashMap::new(),
+            last_taken: None,
+            interval_ms: settings.interval(),
             detail_view: DetailView::All,
             dark: settings.dark,
             _subscriptions: subscriptions,
@@ -280,6 +350,16 @@ impl AppView {
 
     fn drain(&mut self) {
         while let Ok(snap) = self.rx.try_recv() {
+            if self.last_taken != Some(snap.taken_at) {
+                self.last_taken = Some(snap.taken_at);
+                for p in &snap.processes {
+                    let entry = self.history.entry(p.pid).or_default();
+                    entry.push((p.cpu, p.memory));
+                    if entry.len() > 60 {
+                        entry.remove(0);
+                    }
+                }
+            }
             self.snapshot = Some(snap);
         }
         while let Ok((ip, host)) = self.dns_rx.try_recv() {
@@ -293,6 +373,14 @@ impl AppView {
         while let Ok((pid, d)) = self.detail_rx.try_recv() {
             self.detail_pending.remove(&pid);
             self.detail_cache.insert(pid, d);
+        }
+        while let Ok((pid, h)) = self.hash_rx.try_recv() {
+            self.hash_pending.remove(&pid);
+            self.hash_cache.insert(pid, h);
+        }
+        while let Ok((pid, s)) = self.sig_rx.try_recv() {
+            self.sig_pending.remove(&pid);
+            self.sig_cache.insert(pid, s);
         }
         if let Some(snap) = &self.snapshot {
             let sockets = snap.sockets.clone();
@@ -348,19 +436,46 @@ impl AppView {
             .and_then(|s| s.processes.iter().find(|p| p.pid == pid).cloned())
         {
             self.request_version(&p);
+            self.request_fingerprint(&p);
         }
         self.request_detail(pid);
+    }
+
+    fn request_fingerprint(&mut self, p: &ProcInfo) {
+        let Some(exe) = p.exe.clone() else { return };
+        let pid = p.pid;
+        if self.hash_cache.contains_key(&pid) || !self.hash_pending.insert(pid) {
+            return;
+        }
+        let tx = self.hash_tx.clone();
+        let exe_hash = exe.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((pid, crate::sha256::file(&exe_hash)));
+        });
+        if !self.sig_cache.contains_key(&pid) && self.sig_pending.insert(pid) {
+            let tx = self.sig_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send((pid, crate::signature::verify(&exe)));
+            });
+        }
     }
 
     fn visible_processes(&self) -> Vec<ProcInfo> {
         let Some(snap) = &self.snapshot else {
             return Vec::new();
         };
-        filter_sort(&snap.processes, &self.query, self.filter, self.sort)
+        filter_sort(
+            &snap.processes,
+            &self.query,
+            self.filter,
+            self.sort,
+            self.cpu_min,
+            self.mem_min_mb.saturating_mul(1024 * 1024),
+        )
     }
 
     fn save_settings(&self) {
-        crate::settings::save(self.dark, self.sort, self.filter);
+        crate::settings::save(self.dark, self.sort, self.filter, self.interval_ms);
     }
 
     fn sockets_for(&self, pid: u32) -> Vec<SocketInfo> {
@@ -527,9 +642,14 @@ impl AppView {
                     visible_count,
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let visible = this.visible_processes();
+                        let parents: HashMap<u32, Option<u32>> = this
+                            .snapshot
+                            .as_ref()
+                            .map(|s| s.processes.iter().map(|p| (p.pid, p.ppid)).collect())
+                            .unwrap_or_default();
                         range
                             .filter_map(|i| visible.get(i))
-                            .map(|p| this.proc_row(p, cx))
+                            .map(|p| this.proc_row(p, depth_of(p.pid, &parents), cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -636,6 +756,23 @@ impl AppView {
                         div()
                             .flex()
                             .flex_row()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Input::new(&self.cpu_min_input)
+                                    .cleanable(true)
+                                    .w(gpui_kit::px(112.)),
+                            )
+                            .child(
+                                Input::new(&self.mem_min_input)
+                                    .cleanable(true)
+                                    .w(gpui_kit::px(128.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
                             .gap_1()
                             .flex_wrap()
                             .items_center()
@@ -672,7 +809,7 @@ impl AppView {
             .child(list)
     }
 
-    fn proc_row(&self, p: &ProcInfo, cx: &mut Context<Self>) -> impl IntoElement {
+    fn proc_row(&self, p: &ProcInfo, depth: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected == Some(p.pid);
         let pid = p.pid;
         let mut row = div()
@@ -695,9 +832,17 @@ impl AppView {
         }
         row = row.child(
             div()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(shorten(&p.name, 40)),
+                .flex()
+                .flex_row()
+                .gap_1()
+                .items_center()
+                .child(div().w(gpui_kit::px(16.0 * depth as f32)))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(shorten(&p.name, 40)),
+                ),
         );
         row = row.child(
             div()
@@ -925,6 +1070,112 @@ impl AppView {
                     })),
             );
         }
+        let suspended = self.suspended.contains(&p.pid);
+        actions = actions.child(
+            Button::new("suspend")
+                .label(if suspended { "Reprendre" } else { "Suspendre" })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let r = if this.suspended.contains(&pid) {
+                        crate::control::resume_process(pid).map(|()| {
+                            this.suspended.remove(&pid);
+                        })
+                    } else {
+                        crate::control::suspend_process(pid).map(|()| {
+                            this.suspended.insert(pid);
+                        })
+                    };
+                    match r {
+                        Ok(()) => {
+                            window.push_notification(format!("PID {pid} : état mis à jour."), cx)
+                        }
+                        Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                    }
+                    cx.notify();
+                })),
+        );
+        for (id, label, class) in [
+            ("prio-high", "Priorité élevée", 0x80u32),
+            ("prio-normal", "Priorité normale", 0x20u32),
+            ("prio-below", "Priorité basse", 0x4000u32),
+        ] {
+            actions = actions.child(Button::new(id).small().label(label).on_click(cx.listener(
+                move |_, _, window, cx| match crate::control::set_priority(pid, class) {
+                    Ok(()) => {
+                        window.push_notification(format!("Priorité du PID {pid} modifiée."), cx)
+                    }
+                    Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                },
+            )));
+        }
+        actions =
+            actions.child(
+                Button::new("affinity-one")
+                    .small()
+                    .label("CPU 0 seul")
+                    .on_click(cx.listener(
+                        move |_, _, window, cx| match crate::control::set_affinity(pid, 1) {
+                            Ok(()) => {
+                                window.push_notification(format!("PID {pid} limité au CPU 0."), cx)
+                            }
+                            Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                        },
+                    )),
+            );
+        actions = actions.child(
+            Button::new("affinity-all")
+                .small()
+                .label("Tous les CPU")
+                .on_click(
+                    cx.listener(move |_, _, window, cx| {
+                        match crate::control::set_affinity(pid, usize::MAX) {
+                            Ok(()) => {
+                                window.push_notification(format!("PID {pid} : affinité libre."), cx)
+                            }
+                            Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                        }
+                    }),
+                ),
+        );
+        for (id, label, json) in [
+            ("export-txt", "Exporter .txt", false),
+            ("export-json", "Exporter .json", true),
+        ] {
+            actions = actions.child(Button::new(id).label(label).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    let Some(p) = this
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid).cloned())
+                    else {
+                        return;
+                    };
+                    let content = if json {
+                        crate::export::build_json(
+                            &p,
+                            this.version_cache.get(&pid),
+                            &this.services_for(pid),
+                            &this.sockets_for(pid),
+                            &this.dns_cache,
+                            this.detail_cache.get(&pid),
+                        )
+                    } else {
+                        crate::export::build_txt(
+                            &p,
+                            this.version_cache.get(&pid),
+                            &this.services_for(pid),
+                            &this.sockets_for(pid),
+                            &this.dns_cache,
+                            this.detail_cache.get(&pid),
+                        )
+                    };
+                    match crate::export::write_export(pid, json, &content) {
+                        Ok(path) => window
+                            .push_notification(format!("Rapport écrit : {}", path.display()), cx),
+                        Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                    }
+                },
+            )));
+        }
         body = body.child(actions);
 
         // Accès rapide : une vue par section, sans défilement.
@@ -1010,8 +1261,40 @@ impl AppView {
                 );
             }
         }
+        let hash = self.hash_cache.get(&pid).cloned().flatten();
+        let sig = self.sig_cache.get(&pid).cloned().flatten();
+        let mut identity_section = section("Identité", cx).child(identity);
+        if self.hash_cache.contains_key(&pid) || self.hash_pending.contains(&pid) {
+            identity_section = identity_section.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(match hash {
+                        Some(h) => format!("SHA-256 : {}…", &h[..16.min(h.len())]),
+                        None if self.hash_pending.contains(&pid) => {
+                            "SHA-256 : calcul en cours…".to_string()
+                        }
+                        None => "SHA-256 : indisponible".to_string(),
+                    }),
+            );
+        }
+        if self.sig_cache.contains_key(&pid) || self.sig_pending.contains(&pid) {
+            identity_section = identity_section.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(match sig {
+                        Some(true) => "Signature Authenticode : valide".to_string(),
+                        Some(false) => "Signature Authenticode : invalide ou absente".to_string(),
+                        None if self.sig_pending.contains(&pid) => {
+                            "Signature : vérification en cours…".to_string()
+                        }
+                        None => "Signature Authenticode : inconnue".to_string(),
+                    }),
+            );
+        }
         if matches!(self.detail_view, DetailView::All | DetailView::Identity) {
-            body = body.child(section("Identité", cx).child(identity));
+            body = body.child(identity_section);
         }
 
         // Mémoire et ressources
@@ -1086,6 +1369,40 @@ impl AppView {
             );
         }
         if matches!(self.detail_view, DetailView::All | DetailView::Memory) {
+            let hist = self.history.get(&pid).cloned().unwrap_or_default();
+            if hist.len() >= 2 {
+                let points: Vec<(f32, u64)> = hist
+                    .iter()
+                    .skip(hist.len().saturating_sub(20))
+                    .copied()
+                    .collect();
+                let max_cpu = points.iter().map(|(c, _)| *c).fold(1.0f32, f32::max);
+                let mut bars = div().flex().flex_row().gap_1().items_end().h_10();
+                for (cpu, _) in points {
+                    let h = ((cpu / max_cpu) * 36.0).max(2.0);
+                    bars = bars.child(
+                        div()
+                            .w_2()
+                            .h(gpui_kit::px(h))
+                            .bg(cx.theme().accent)
+                            .border_1()
+                            .border_color(cx.theme().border),
+                    );
+                }
+                memory_section = memory_section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Historique CPU (20 derniers relevés)"),
+                        )
+                        .child(bars),
+                );
+            }
             body = body.child(memory_section);
         }
 
@@ -1225,6 +1542,7 @@ impl AppView {
         }
         for s in services {
             let running = s.state.contains("cours") || s.state.contains("Exécution");
+            let paused = s.state == "En pause";
             let mut row = div()
                 .flex()
                 .flex_row()
@@ -1251,6 +1569,89 @@ impl AppView {
                         .child(d.clone()),
                 );
             }
+            let mut meta = String::new();
+            if let Some(t) = &s.start_type {
+                meta.push_str(&format!("Démarrage : {t} · "));
+            }
+            if let Some(a) = &s.account {
+                meta.push_str(&format!("Compte : {a} · "));
+            }
+            if let Some(b) = &s.binary_path {
+                meta.push_str(&format!("Binaire : {b} · "));
+            }
+            if !s.dependencies.is_empty() {
+                meta.push_str(&format!("Dépendances : {} · ", s.dependencies.join(", ")));
+            }
+            if !meta.is_empty() {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(meta.trim_end_matches(" · ").to_string()),
+                );
+            }
+            let mut svc_actions = div().flex().flex_row().gap_1();
+            if s.state == "Arrêté" {
+                let svc_name = s.name.clone();
+                svc_actions = svc_actions.child(
+                    Button::new(format!("svc-start-{}", s.name))
+                        .small()
+                        .label("Démarrer")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            match crate::control::service_start(&svc_name) {
+                                Ok(()) => window
+                                    .push_notification(format!("Service {svc_name} démarré."), cx),
+                                Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                            }
+                        })),
+                );
+            }
+            if running {
+                let stop_name = s.name.clone();
+                let pause_name = s.name.clone();
+                svc_actions = svc_actions.child(
+                    Button::new(format!("svc-stop-{}", s.name))
+                        .small()
+                        .label("Arrêter")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            match crate::control::service_stop(&stop_name) {
+                                Ok(()) => window
+                                    .push_notification(format!("Service {stop_name} arrêté."), cx),
+                                Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                            }
+                        })),
+                );
+                svc_actions = svc_actions.child(
+                    Button::new(format!("svc-pause-{}", s.name))
+                        .small()
+                        .label("Pause")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            match crate::control::service_pause(&pause_name) {
+                                Ok(()) => window.push_notification(
+                                    format!("Service {pause_name} mis en pause."),
+                                    cx,
+                                ),
+                                Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                            }
+                        })),
+                );
+            }
+            if paused {
+                let cont_name = s.name.clone();
+                svc_actions = svc_actions.child(
+                    Button::new(format!("svc-continue-{}", s.name))
+                        .small()
+                        .label("Reprendre")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            match crate::control::service_continue(&cont_name) {
+                                Ok(()) => window
+                                    .push_notification(format!("Service {cont_name} repris."), cx),
+                                Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                            }
+                        })),
+                );
+            }
+            row = row.child(svc_actions);
             services_section = services_section.child(row);
         }
         if matches!(self.detail_view, DetailView::All | DetailView::Services) {
@@ -1332,6 +1733,36 @@ impl AppView {
                 if matches!(self.detail_view, DetailView::All | DetailView::Conns)
                     && !conns.is_empty()
                 {
+                    // Agrégation par destination distante.
+                    let mut by_dest: HashMap<String, usize> = HashMap::new();
+                    for s in conns {
+                        if let Some(ip) = &s.remote_ip {
+                            let key = ip
+                                .parse::<IpAddr>()
+                                .ok()
+                                .and_then(|a| self.dns_cache.get(&a).cloned().flatten())
+                                .unwrap_or_else(|| ip.clone());
+                            *by_dest.entry(key).or_default() += 1;
+                        }
+                    }
+                    let mut agg: Vec<(String, usize)> = by_dest.into_iter().collect();
+                    agg.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                    let mut agg_row = div()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Destinations"),
+                        );
+                    for (dest, n) in agg.iter().take(6) {
+                        agg_row = agg_row.child(pill(format!("{dest} ×{n}"), cx));
+                    }
+                    network = network.child(agg_row);
                     network = network.child(
                         div()
                             .text_sm()
@@ -1467,23 +1898,48 @@ fn theme_mode(dark: bool, cx: &mut Context<AppView>) {
 
 impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let errors: Vec<String> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.errors.clone())
+            .unwrap_or_default();
+        let mut root = div()
             .flex()
             .flex_col()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_header(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_list(cx))
-                    .child(self.render_detail(cx)),
-            )
+            .child(self.render_header(cx));
+        if !errors.is_empty() {
+            let mut strip = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_5()
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box);
+            for e in errors.iter().take(3) {
+                strip = strip.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(e.clone()),
+                );
+            }
+            root = root.child(strip);
+        }
+        root.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_list(cx))
+                .child(self.render_detail(cx)),
+        )
     }
 }
 
@@ -1492,17 +1948,20 @@ fn filter_sort(
     query: &str,
     filter: ListFilter,
     sort: SortKey,
+    min_cpu: f32,
+    min_mem: u64,
 ) -> Vec<ProcInfo> {
     let q = query.trim().to_lowercase();
     let mut v: Vec<ProcInfo> = processes
         .iter()
         .filter(|p| {
-            if !filter.matches(p) {
+            if !filter.matches(p) || p.cpu < min_cpu || p.memory < min_mem {
                 return false;
             }
             q.is_empty()
                 || p.name.to_lowercase().contains(&q)
                 || p.pid.to_string().contains(&q)
+                || p.cmd.join(" ").to_lowercase().contains(&q)
                 || p.exe
                     .as_ref()
                     .map(|e| e.to_string_lossy().to_lowercase().contains(&q))
@@ -1564,23 +2023,23 @@ mod tests {
     #[test]
     fn query_matches_name_pid_and_path() {
         assert_eq!(
-            filter_sort(&sample(), "a", ListFilter::All, SortKey::Name).len(),
+            filter_sort(&sample(), "a", ListFilter::All, SortKey::Name, 0.0, 0).len(),
             1
         );
         assert_eq!(
-            filter_sort(&sample(), "30", ListFilter::All, SortKey::Name).len(),
+            filter_sort(&sample(), "30", ListFilter::All, SortKey::Name, 0.0, 0).len(),
             1
         );
         assert_eq!(
-            filter_sort(&sample(), "c:\\", ListFilter::All, SortKey::Name).len(),
+            filter_sort(&sample(), "c:\\", ListFilter::All, SortKey::Name, 0.0, 0).len(),
             3
         );
-        assert!(filter_sort(&sample(), "zzz", ListFilter::All, SortKey::Name).is_empty());
+        assert!(filter_sort(&sample(), "zzz", ListFilter::All, SortKey::Name, 0.0, 0).is_empty());
     }
 
     #[test]
     fn filters_drop_non_matching_processes() {
-        let count = |f: ListFilter| filter_sort(&sample(), "", f, SortKey::Name).len();
+        let count = |f: ListFilter| filter_sort(&sample(), "", f, SortKey::Name, 0.0, 0).len();
         assert_eq!(count(ListFilter::All), 3);
         assert_eq!(count(ListFilter::Network), 2);
         assert_eq!(count(ListFilter::Listen), 1);
@@ -1591,7 +2050,7 @@ mod tests {
     #[test]
     fn sorts() {
         let pids = |sort: SortKey| -> Vec<u32> {
-            filter_sort(&sample(), "", ListFilter::All, sort)
+            filter_sort(&sample(), "", ListFilter::All, sort, 0.0, 0)
                 .iter()
                 .map(|p| p.pid)
                 .collect()
@@ -1601,5 +2060,50 @@ mod tests {
         assert_eq!(pids(SortKey::Cpu), vec![2, 10, 30]);
         assert_eq!(pids(SortKey::Memory), vec![30, 2, 10]);
         assert_eq!(pids(SortKey::Listen), vec![2, 10, 30]);
+    }
+}
+
+#[cfg(test)]
+mod threshold_tests {
+    use super::*;
+
+    #[test]
+    fn thresholds_filter_by_cpu_and_memory() {
+        let p = |pid: u32, cpu: f32, mem: u64| ProcInfo {
+            pid,
+            ppid: None,
+            name: format!("p{pid}.exe"),
+            exe: None,
+            cmd: vec![],
+            cpu,
+            memory: mem,
+            virtual_memory: 0,
+            accumulated_cpu_time: 0,
+            run_time: 0,
+            start_time: 0,
+            disk_read: 0,
+            disk_written: 0,
+            user_id: None,
+            session_id: None,
+            environ: vec![],
+            access_denied: false,
+            listen_count: 0,
+            conn_count: 0,
+        };
+        let all = vec![p(1, 1.0, 100), p(2, 50.0, 200), p(3, 60.0, 50)];
+        assert_eq!(
+            filter_sort(&all, "", ListFilter::All, SortKey::Pid, 10.0, 0)
+                .iter()
+                .map(|x| x.pid)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(
+            filter_sort(&all, "", ListFilter::All, SortKey::Pid, 0.0, 150)
+                .iter()
+                .map(|x| x.pid)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
     }
 }

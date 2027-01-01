@@ -254,6 +254,80 @@ fn query_description(h: windows::Win32::System::Services::SC_HANDLE, name: &str)
     pwstr_to_string(desc.lpDescription)
 }
 
+fn start_type_fr(code: u32) -> String {
+    match code {
+        0 => "Système".to_owned(),
+        1 => "Automatique".to_owned(),
+        2 => "Manuelle".to_owned(),
+        3 => "Désactivé".to_owned(),
+        4 => "Défaillance".to_owned(),
+        _ => "Inconnu".to_owned(),
+    }
+}
+
+#[cfg(windows)]
+fn query_config(
+    h: windows::Win32::System::Services::SC_HANDLE,
+    name: &str,
+) -> (Option<String>, Option<String>, Option<String>, Vec<String>) {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenServiceW, QueryServiceConfigW, SERVICE_QUERY_CONFIG,
+    };
+    let w = wide(name);
+    let Ok(svc) =
+        (unsafe { OpenServiceW(h, windows::core::PCWSTR(w.as_ptr()), SERVICE_QUERY_CONFIG) })
+    else {
+        return (None, None, None, Vec::new());
+    };
+    let mut needed = 0u32;
+    let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
+    if needed == 0 {
+        let _ = unsafe { CloseServiceHandle(svc) };
+        return (None, None, None, Vec::new());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok =
+        unsafe { QueryServiceConfigW(svc, Some(buf.as_mut_ptr() as *mut _), needed, &mut needed) };
+    let _ = unsafe { CloseServiceHandle(svc) };
+    if ok.is_err() {
+        return (None, None, None, Vec::new());
+    }
+    let cfg = unsafe {
+        &*(buf.as_ptr() as *const windows::Win32::System::Services::QUERY_SERVICE_CONFIGW)
+    };
+    let deps = if cfg.lpDependencies.is_null() {
+        Vec::new()
+    } else {
+        let mut v = Vec::new();
+        unsafe {
+            let mut p = cfg.lpDependencies.0;
+            loop {
+                let start = p;
+                while *p != 0 {
+                    p = p.add(1);
+                }
+                let len = p.offset_from(start) as usize;
+                if len > 0 {
+                    v.push(String::from_utf16_lossy(std::slice::from_raw_parts(
+                        start, len,
+                    )));
+                }
+                p = p.add(1);
+                if *p == 0 {
+                    break;
+                }
+            }
+        }
+        v
+    };
+    (
+        Some(start_type_fr(cfg.dwStartType.0)),
+        pwstr_to_string(cfg.lpServiceStartName),
+        pwstr_to_string(cfg.lpBinaryPathName),
+        deps,
+    )
+}
+
 #[cfg(windows)]
 fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32, Vec<ServiceInfo>> {
     use windows::Win32::System::Services::{
@@ -313,11 +387,16 @@ fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32,
                 cache.insert(name.clone(), d.clone());
                 d
             };
+            let (start_type, account, binary_path, dependencies) = query_config(scm, &name);
             out.entry(pid).or_default().push(ServiceInfo {
                 name,
                 display_name: display,
                 description,
                 state: state_fr(e.ServiceStatusProcess.dwCurrentState.0),
+                start_type,
+                account,
+                binary_path,
+                dependencies,
             });
         }
         match r {

@@ -1,11 +1,15 @@
 mod app;
 mod collect;
+mod control;
 mod detail;
 mod dns;
+mod export;
 mod model;
 mod ports;
 mod report;
 mod settings;
+mod sha256;
+mod signature;
 mod theme;
 
 #[cfg(windows)]
