@@ -1,0 +1,246 @@
+//! Auto-mise à jour : dernière release GitHub, téléchargement de l'exe,
+//! remplacement par un script externe puis redémarrage.
+
+const REPO: &str = "FewFred/Process";
+const ASSET: &str = "process-inspector.exe";
+
+#[derive(Clone, Debug)]
+pub struct Latest {
+    pub tag: String,
+    pub url: String,
+}
+
+#[derive(Debug)]
+pub enum UpdateResult {
+    UpToDate,
+    Available(Latest),
+    Failed(String),
+}
+
+/// Compare deux versions "vX.Y.Z" (ou "X.Y.Z"). True si `tag` est plus récent.
+pub fn is_newer(current: &str, tag: &str) -> bool {
+    let parse = |v: &str| -> Option<Vec<u32>> {
+        v.trim_start_matches('v')
+            .split('.')
+            .map(|p| p.parse::<u32>().ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(a), Some(b)) = (parse(current), parse(tag)) else {
+        return false;
+    };
+    b > a
+}
+
+fn json_string_field(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = body.find(&needle)? + needle.len();
+    let rest = body[start..].trim_start_matches([':', ' ', '\t']);
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+/// Extrait le tag et l'URL de l'asset `process-inspector.exe` d'une réponse
+/// de l'API `releases/latest` (parsing minimal, sans dépendance JSON).
+/// Valeur string d'un champ JSON à partir d'une position, tolérant aux espaces.
+fn json_value_after(body: &str, from: usize, key: &str) -> Option<usize> {
+    let pos = body[from..].find(&format!("\"{key}\""))? + from;
+    let rest = body[pos + key.len() + 2..].trim_start_matches([':', ' ', '\t', '\n', '\r']);
+    let rest = rest.strip_prefix('"')?;
+    Some(body.len() - rest.len())
+}
+
+pub fn parse_latest(body: &str) -> Option<Latest> {
+    let tag = json_string_field(body, "tag_name")?;
+    let asset_pos = body.find(&format!("\"{ASSET}\""))?;
+    let start = json_value_after(body, asset_pos, "browser_download_url")?;
+    let end = body[start..].find('"')? + start;
+    Some(Latest {
+        tag,
+        url: body[start..end].to_owned(),
+    })
+}
+
+#[cfg(windows)]
+fn http_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
+    };
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    unsafe {
+        let agent = wide("ProcessInspector");
+        let session = WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen a échoué".to_owned());
+        }
+        let _ = WinHttpSetTimeouts(session, 5000, 10000, 10000, 15000);
+        let host_w = wide(host);
+        let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        if conn.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpConnect a échoué".to_owned());
+        }
+        let verb = wide("GET");
+        let path_w = wide(path);
+        let req = WinHttpOpenRequest(
+            conn,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest a échoué".to_owned());
+        }
+        let send = WinHttpSendRequest(req, None, None, 0, 0, 0);
+        if send.is_err() {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpSendRequest a échoué".to_owned());
+        }
+        let recv = WinHttpReceiveResponse(req, std::ptr::null_mut());
+        if recv.is_err() {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("WinHttpReceiveResponse a échoué".to_owned());
+        }
+        let mut body = Vec::new();
+        loop {
+            let mut buf = [0u8; 8192];
+            let mut read = 0u32;
+            let r = WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read);
+            if r.is_err() {
+                break;
+            }
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..read as usize]);
+        }
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(conn);
+        let _ = WinHttpCloseHandle(session);
+        Ok(body)
+    }
+}
+
+#[cfg(not(windows))]
+fn http_get(_host: &str, _path: &str) -> Result<Vec<u8>, String> {
+    Err("non-Windows".to_owned())
+}
+
+fn split_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    Some((host.to_owned(), format!("/{path}")))
+}
+
+/// Récupère la dernière release du dépôt.
+pub fn check_latest() -> UpdateResult {
+    let path = format!("/repos/{REPO}/releases/latest");
+    let Ok(body) = http_get("api.github.com", &path) else {
+        return UpdateResult::Failed("serveur GitHub injoignable".to_owned());
+    };
+    let Ok(text) = String::from_utf8(body) else {
+        return UpdateResult::Failed("réponse GitHub illisible".to_owned());
+    };
+    match parse_latest(&text) {
+        Some(l) if is_newer(env!("CARGO_PKG_VERSION"), &l.tag) => UpdateResult::Available(l),
+        Some(_) => UpdateResult::UpToDate,
+        None => UpdateResult::Failed("release introuvable".to_owned()),
+    }
+}
+
+/// Télécharge l'asset d'une release.
+pub fn download(url: &str) -> Result<Vec<u8>, String> {
+    let (host, path) = split_url(url).ok_or("URL invalide")?;
+    http_get(&host, &path)
+}
+
+/// Écrit le nouvel exe + un script qui attend la sortie du processus,
+/// remplace l'exe, puis relance. Le processus courant s'arrête ensuite.
+pub fn install(data: Vec<u8>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let tmp = std::env::temp_dir().join("process-inspector-new.exe");
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    let script = std::env::temp_dir().join("process-inspector-update.ps1");
+    let content = format!(
+        "$exe = '{}'\n$new = '{}'\nwhile (Get-Process -Name 'process-inspector' -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}\nCopy-Item -Force $new $exe\nRemove-Item $new -ErrorAction SilentlyContinue\nRemove-Item $PSCommandPath -ErrorAction SilentlyContinue\nStart-Process $exe\n",
+        exe.display(),
+        tmp.display()
+    );
+    std::fs::write(&script, content).map_err(|e| e.to_string())?;
+    let _ = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script.to_string_lossy(),
+        ])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_compare() {
+        assert!(is_newer("0.5.1", "v0.6.0"));
+        assert!(is_newer("0.5.1", "0.5.2"));
+        assert!(!is_newer("0.6.0", "v0.5.1"));
+        assert!(!is_newer("0.5.1", "v0.5.1"));
+        assert!(!is_newer("0.5.1", "nonsense"));
+    }
+
+    #[test]
+    fn parses_latest_release_json() {
+        let body = r#"{"tag_name": "v0.6.0", "assets": [
+            {"name": "process-inspector.exe", "browser_download_url": "https://github.com/FewFred/Process/releases/download/v0.6.0/process-inspector.exe"},
+            {"name": "other", "browser_download_url": "https://x/y"}]}"#;
+        let l = parse_latest(body).unwrap();
+        assert_eq!(l.tag, "v0.6.0");
+        assert!(l.url.ends_with("process-inspector.exe"));
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_check_latest() {
+        match check_latest() {
+            UpdateResult::UpToDate => println!("à jour"),
+            UpdateResult::Available(l) => println!("{} -> {}", l.tag, l.url),
+            UpdateResult::Failed(e) => panic!("échec : {e}"),
+        }
+    }
+
+    #[test]
+    fn split_url_keeps_host_and_path() {
+        assert_eq!(
+            split_url("https://github.com/a/b"),
+            Some(("github.com".to_owned(), "/a/b".to_owned()))
+        );
+        assert_eq!(split_url("http://x/y"), None);
+    }
+}

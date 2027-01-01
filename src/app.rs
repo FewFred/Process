@@ -204,6 +204,10 @@ pub struct AppView {
     detail_view: DetailView,
     selected: Option<u32>,
     dns_rx: Receiver<(IpAddr, Option<String>)>,
+    update_rx: Receiver<crate::update::UpdateResult>,
+    update_tx: std::sync::mpsc::Sender<crate::update::UpdateResult>,
+    update_available: Option<crate::update::Latest>,
+    update_notice: Option<String>,
     dns_queue_tx: std::sync::mpsc::Sender<IpAddr>,
     dns_cache: HashMap<IpAddr, Option<String>>,
     dns_pending: HashSet<IpAddr>,
@@ -253,6 +257,7 @@ impl AppView {
         let interval_ms = settings.interval();
         let (worker, rx) = collect::spawn_worker(interval_ms);
         let (dns_tx, dns_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         // Single DNS worker thread: one getnameinfo at a time, no thread storm.
         let (dns_queue_tx, dns_queue_rx) = mpsc::channel::<IpAddr>();
         {
@@ -380,6 +385,10 @@ impl AppView {
             sort: settings.sort.unwrap_or(SortKey::Name),
             selected: None,
             dns_rx,
+            update_rx,
+            update_tx,
+            update_available: None,
+            update_notice: None,
             dns_queue_tx,
             dns_cache: HashMap::new(),
             dns_pending: HashSet::new(),
@@ -465,6 +474,21 @@ impl AppView {
             changed = true;
             self.dns_pending.remove(&ip);
             self.dns_cache.insert(ip, host);
+        }
+        while let Ok(result) = self.update_rx.try_recv() {
+            changed = true;
+            match result {
+                crate::update::UpdateResult::UpToDate => {
+                    self.update_notice =
+                        Some(format!("Version {} à jour.", env!("CARGO_PKG_VERSION")));
+                }
+                crate::update::UpdateResult::Available(l) => {
+                    self.update_available = Some(l);
+                }
+                crate::update::UpdateResult::Failed(e) => {
+                    self.update_notice = Some(format!("Mise à jour indisponible : {e}"));
+                }
+            }
         }
         while let Ok((key, v)) = self.version_rx.try_recv() {
             changed = true;
@@ -709,6 +733,18 @@ impl AppView {
                         .child(format!("{errors} erreur(s) de collecte")),
                 )
             })
+            .child(
+                Button::new("update")
+                    .small()
+                    .label("Mettre à jour")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.push_notification("Recherche de mise à jour…", cx);
+                        let tx = this.update_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::update::check_latest());
+                        });
+                    })),
+            )
             .child(
                 Button::new("export-csv")
                     .small()
@@ -2382,7 +2418,33 @@ fn theme_mode(dark: bool, cx: &mut Context<AppView>) {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(notice) = self.update_notice.take() {
+            window.push_notification(notice, cx);
+        }
+        if let Some(latest) = self.update_available.take() {
+            let tag = latest.tag.clone();
+            let url = std::sync::Arc::new(latest.url.clone());
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let url = url.clone();
+                alert
+                    .title(format!("Mise à jour {tag} disponible"))
+                    .description(
+                        "Télécharger et installer la nouvelle version ? L'application redémarrera.",
+                    )
+                    .confirm()
+                    .ok_text("Mettre à jour")
+                    .on_ok(move |_, _, _| {
+                        let url = url.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(data) = crate::update::download(&url) {
+                                let _ = crate::update::install(data);
+                            }
+                        });
+                        true
+                    })
+            });
+        }
         let errors: Vec<String> = self
             .snapshot
             .as_ref()

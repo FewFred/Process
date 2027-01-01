@@ -12,6 +12,7 @@ mod settings;
 mod sha256;
 mod signature;
 mod theme;
+mod update;
 
 #[cfg(windows)]
 fn main() {
