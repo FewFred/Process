@@ -50,7 +50,12 @@ pub fn build_json(
     let conns: Vec<&SocketInfo> = sockets.iter().filter(|s| !s.is_listen).collect();
     let mut out = String::from("{\n");
     out.push_str(&format!("  \"pid\": {},\n", p.pid));
-    out.push_str(&format!("  \"ppid\": {},\n", p.ppid.unwrap_or(0)));
+    out.push_str(&format!(
+        "  \"ppid\": {},\n",
+        p.ppid
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_owned())
+    ));
     out.push_str(&format!("  \"name\": \"{}\",\n", json_escape(&p.name)));
     out.push_str(&format!(
         "  \"exe\": {},\n",
@@ -62,7 +67,9 @@ pub fn build_json(
     ));
     out.push_str(&format!(
         "  \"cpu_percent\": {},\n  \"memory_bytes\": {},\n  \"virtual_memory_bytes\": {},\n",
-        p.cpu, p.memory, p.virtual_memory
+        if p.cpu.is_finite() { p.cpu } else { 0.0 },
+        p.memory,
+        p.virtual_memory
     ));
     out.push_str(&format!(
         "  \"start_time_unix\": {},\n  \"run_time_seconds\": {},\n  \"accumulated_cpu_time_seconds\": {},\n",
@@ -195,20 +202,12 @@ pub fn build_txt(
             out.push_str(&format!("\nHandles : {n}"));
         }
     }
-    if !p.environ.is_empty() {
-        out.push_str(&format!(
-            "\n\nVariables d'environnement ({}):",
-            p.environ.len()
-        ));
-        for line in &p.environ {
-            out.push_str(&format!("\n{line}"));
-        }
-    }
+    // shortcut: environ volontairement exclu (peut contenir des secrets).
     out
 }
 
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
+    if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_owned()
@@ -218,33 +217,51 @@ fn csv_field(s: &str) -> String {
 /// Snapshot complet en CSV : une ligne par processus, puis une par socket.
 pub fn snapshot_csv(snap: &crate::model::Snapshot) -> String {
     let mut out = String::from("kind,pid,ppid,name,exe,cpu,memory,listen,conn,proto,local_ip,local_port,remote_ip,remote_port,state\n");
+    let row = |fields: &[String]| fields.join(",") + "\n";
     for p in &snap.processes {
-        out.push_str(&format!(
-            "process,{},{},{},{:.1},{},{},{},{},,,,,,\n",
-            p.pid,
+        out.push_str(&row(&[
+            "process".to_owned(),
+            p.pid.to_string(),
             p.ppid.map(|v| v.to_string()).unwrap_or_default(),
             csv_field(&p.name),
             p.exe
                 .as_ref()
                 .map(|e| csv_field(&e.to_string_lossy()))
                 .unwrap_or_default(),
-            p.cpu,
-            p.memory,
-            p.listen_count,
-            p.conn_count,
-        ));
+            if p.cpu.is_finite() {
+                p.cpu.to_string()
+            } else {
+                "0".to_owned()
+            },
+            p.memory.to_string(),
+            p.listen_count.to_string(),
+            p.conn_count.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ]));
     }
     for s in &snap.sockets {
-        out.push_str(&format!(
-            "socket,{},,,,,,,{}, {},{},{},{},{}\n",
-            s.pid,
-            s.proto,
-            s.local_ip,
-            s.local_port,
-            s.remote_ip.clone().unwrap_or_default(),
+        out.push_str(&row(&[
+            "socket".to_owned(),
+            s.pid.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            s.proto.to_owned(),
+            csv_field(&s.local_ip),
+            s.local_port.to_string(),
+            csv_field(&s.remote_ip.clone().unwrap_or_default()),
             s.remote_port.map(|v| v.to_string()).unwrap_or_default(),
-            s.state.unwrap_or_default(),
-        ));
+            csv_field(s.state.unwrap_or_default()),
+        ]));
     }
     out
 }
@@ -323,6 +340,57 @@ mod tests {
         let csv = snapshot_csv(&snap);
         assert!(csv.starts_with("kind,pid,ppid"), "{csv}");
         assert!(csv.contains("process,42,1,test.exe"), "{csv}");
+    }
+
+    #[test]
+    fn csv_rows_have_15_columns_and_keep_exe() {
+        let snap = crate::model::Snapshot {
+            taken_at: std::time::SystemTime::now(),
+            processes: vec![ProcInfo {
+                pid: 42,
+                ppid: Some(1),
+                name: "x.exe".into(),
+                exe: Some(std::path::PathBuf::from("C:\\a\\x.exe")),
+                cmd: vec![],
+                cpu: 1.5,
+                memory: 10,
+                virtual_memory: 20,
+                accumulated_cpu_time: 3,
+                run_time: 4,
+                start_time: 5,
+                disk_read: 0,
+                disk_written: 0,
+                user_id: None,
+                session_id: None,
+                environ: vec![],
+                access_denied: false,
+                listen_count: 1,
+                conn_count: 2,
+            }],
+            sockets: vec![SocketInfo {
+                pid: 42,
+                proto: "tcp",
+                local_ip: "127.0.0.1".into(),
+                local_port: 8080,
+                remote_ip: Some("93.184.216.34".into()),
+                remote_port: Some(443),
+                state: Some("established"),
+                is_listen: false,
+            }],
+            services: std::collections::HashMap::new(),
+            all_services: vec![],
+            is_admin: false,
+            errors: vec![],
+        };
+        let csv = snapshot_csv(&snap);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].contains("C:\\a\\x.exe"));
+        assert!(lines[1].contains(",1.5,"));
+        assert_eq!(lines[1].split(',').count(), 15);
+        assert_eq!(lines[2].split(',').count(), 15);
+        assert!(lines[2].contains("127.0.0.1"));
+        assert!(lines[2].contains(",8080,"));
     }
 
     #[test]

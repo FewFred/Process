@@ -12,7 +12,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --locked --release
       - run: |
           $hash = (Get-FileHash target/release/process-inspector.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  process-inspector.exe" | Set-Content -NoNewline target/release/process-inspector.exe.sha256

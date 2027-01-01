@@ -77,14 +77,19 @@ pub fn descendants(root: u32, pairs: &[(u32, Option<u32>)]) -> Vec<u32> {
 }
 
 /// Termine les descendants puis le processus lui-même, dans cet ordre.
-pub fn terminate_tree(root: u32, pairs: &[(u32, Option<u32>)]) -> Result<usize, String> {
+/// Best effort : un processus déjà mort ne bloque pas le reste de l'arbre.
+/// Retourne le nombre de processus effectivement terminés.
+pub fn terminate_tree(root: u32, pairs: &[(u32, Option<u32>)]) -> usize {
     let mut done = 0;
     for pid in descendants(root, pairs).into_iter().rev() {
-        crate::collect::terminate_process(pid)?;
+        if crate::collect::terminate_process(pid).is_ok() {
+            done += 1;
+        }
+    }
+    if crate::collect::terminate_process(root).is_ok() {
         done += 1;
     }
-    crate::collect::terminate_process(root)?;
-    Ok(done + 1)
+    done
 }
 
 pub fn suspend_process(pid: u32) -> Result<(), String> {
@@ -140,6 +145,30 @@ pub fn set_affinity(pid: u32, mask: usize) -> Result<(), String> {
     }
 }
 
+/// Libère l'affinité sur tous les processeurs du groupe (masque système).
+pub fn set_affinity_all(pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetProcessAffinityMask, OpenProcess, SetProcessAffinityMask, PROCESS_SET_INFORMATION,
+        };
+        let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+            .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let mut process_mask = 0usize;
+        let mut system_mask = 0usize;
+        let r = unsafe { GetProcessAffinityMask(h, &mut process_mask, &mut system_mask) };
+        let r = r.and_then(|()| unsafe { SetProcessAffinityMask(h, system_mask) });
+        let _ = unsafe { CloseHandle(h) };
+        r.map_err(|e| format!("affinité {pid}: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Err("non-Windows".to_owned())
+    }
+}
+
 // ---------- Services ----------
 
 #[cfg(windows)]
@@ -147,20 +176,19 @@ fn open_service(
     name: &str,
     access: u32,
 ) -> Result<windows::Win32::System::Services::SC_HANDLE, String> {
-    use windows::Win32::System::Services::{OpenSCManagerW, OpenServiceW, SC_MANAGER_ALL_ACCESS};
+    use windows::Win32::System::Services::{OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT};
     let scm = unsafe {
         OpenSCManagerW(
             windows::core::PCWSTR::null(),
             windows::core::PCWSTR::null(),
-            SC_MANAGER_ALL_ACCESS,
+            SC_MANAGER_CONNECT,
         )
     }
     .map_err(|e| format!("OpenSCManagerW: {e}"))?;
     let w = wide(name);
-    let svc = unsafe { OpenServiceW(scm, windows::core::PCWSTR(w.as_ptr()), access) }
-        .map_err(|e| format!("OpenServiceW({name}): {e}"))?;
+    let svc = unsafe { OpenServiceW(scm, windows::core::PCWSTR(w.as_ptr()), access) };
     let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
-    Ok(svc)
+    svc.map_err(|e| format!("OpenServiceW({name}): {e}"))
 }
 
 #[cfg(windows)]
@@ -168,8 +196,18 @@ fn service_action(
     name: &str,
     op: fn(windows::Win32::System::Services::SC_HANDLE) -> windows::core::Result<()>,
 ) -> Result<(), String> {
-    use windows::Win32::System::Services::{CloseServiceHandle, SERVICE_ALL_ACCESS};
-    let svc = open_service(name, SERVICE_ALL_ACCESS)?;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, SERVICE_PAUSE_CONTINUE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+        SERVICE_START, SERVICE_STOP,
+    };
+    let svc = open_service(
+        name,
+        SERVICE_QUERY_CONFIG
+            | SERVICE_QUERY_STATUS
+            | SERVICE_START
+            | SERVICE_STOP
+            | SERVICE_PAUSE_CONTINUE,
+    )?;
     let r = op(svc);
     let _ = unsafe { CloseServiceHandle(svc) };
     r.map_err(|e| format!("action service {name}: {e}"))
@@ -194,7 +232,7 @@ pub fn service_stop(name: &str) -> Result<(), String> {
         let mut status = windows::Win32::System::Services::SERVICE_STATUS::default();
         windows::Win32::System::Services::ControlService(
             svc,
-            windows::Win32::System::Services::SERVICE_STOP,
+            windows::Win32::System::Services::SERVICE_CONTROL_STOP,
             &mut status,
         )
     })
@@ -203,18 +241,20 @@ pub fn service_stop(name: &str) -> Result<(), String> {
 pub fn service_pause(name: &str) -> Result<(), String> {
     service_action(name, |svc| unsafe {
         let mut status = windows::Win32::System::Services::SERVICE_STATUS::default();
-        // SERVICE_PAUSE = 128 (winserv.h)
-        windows::Win32::System::Services::ControlService(svc, 128, &mut status)
+        windows::Win32::System::Services::ControlService(
+            svc,
+            windows::Win32::System::Services::SERVICE_CONTROL_PAUSE,
+            &mut status,
+        )
     })
 }
 
 pub fn service_continue(name: &str) -> Result<(), String> {
     service_action(name, |svc| unsafe {
         let mut status = windows::Win32::System::Services::SERVICE_STATUS::default();
-        // SERVICE_CONTINUE = SERVICE_PAUSE_CONTINUE = 64
         windows::Win32::System::Services::ControlService(
             svc,
-            windows::Win32::System::Services::SERVICE_PAUSE_CONTINUE,
+            windows::Win32::System::Services::SERVICE_CONTROL_CONTINUE,
             &mut status,
         )
     })

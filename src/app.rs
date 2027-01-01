@@ -170,19 +170,6 @@ enum ListMode {
     Services,
 }
 
-fn depth_of(pid: u32, parents: &HashMap<u32, Option<u32>>) -> usize {
-    let mut depth = 0;
-    let mut cur = parents.get(&pid).copied().flatten();
-    while let Some(ppid) = cur {
-        depth += 1;
-        if depth >= 6 {
-            break;
-        }
-        cur = parents.get(&ppid).copied().flatten();
-    }
-    depth
-}
-
 fn shorten(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_owned()
@@ -217,28 +204,28 @@ pub struct AppView {
     detail_view: DetailView,
     selected: Option<u32>,
     dns_rx: Receiver<(IpAddr, Option<String>)>,
-    dns_tx: std::sync::mpsc::Sender<(IpAddr, Option<String>)>,
+    dns_queue_tx: std::sync::mpsc::Sender<IpAddr>,
     dns_cache: HashMap<IpAddr, Option<String>>,
     dns_pending: HashSet<IpAddr>,
-    version_rx: Receiver<(u32, FileVersion)>,
-    version_tx: std::sync::mpsc::Sender<(u32, FileVersion)>,
-    version_cache: HashMap<u32, FileVersion>,
-    version_pending: HashSet<u32>,
-    detail_rx: Receiver<(u32, ProcessDetail)>,
-    detail_tx: std::sync::mpsc::Sender<(u32, ProcessDetail)>,
-    detail_cache: HashMap<u32, ProcessDetail>,
-    detail_pending: HashSet<u32>,
-    hash_rx: Receiver<(u32, Option<String>)>,
-    hash_tx: std::sync::mpsc::Sender<(u32, Option<String>)>,
-    hash_cache: HashMap<u32, Option<String>>,
-    hash_pending: HashSet<u32>,
-    sig_rx: Receiver<(u32, Option<crate::signature::SigInfo>)>,
-    sig_tx: std::sync::mpsc::Sender<(u32, Option<crate::signature::SigInfo>)>,
-    sig_cache: HashMap<u32, Option<crate::signature::SigInfo>>,
-    sig_pending: HashSet<u32>,
+    version_rx: Receiver<(CacheKey, FileVersion)>,
+    version_tx: std::sync::mpsc::Sender<(CacheKey, FileVersion)>,
+    version_cache: HashMap<CacheKey, FileVersion>,
+    version_pending: HashSet<CacheKey>,
+    detail_rx: Receiver<(CacheKey, ProcessDetail)>,
+    detail_tx: std::sync::mpsc::Sender<(CacheKey, ProcessDetail)>,
+    detail_cache: HashMap<CacheKey, ProcessDetail>,
+    detail_pending: HashSet<CacheKey>,
+    hash_rx: Receiver<(CacheKey, Option<String>)>,
+    hash_tx: std::sync::mpsc::Sender<(CacheKey, Option<String>)>,
+    hash_cache: HashMap<CacheKey, Option<String>>,
+    hash_pending: HashSet<CacheKey>,
+    sig_rx: Receiver<(CacheKey, Option<crate::signature::SigInfo>)>,
+    sig_tx: std::sync::mpsc::Sender<(CacheKey, Option<crate::signature::SigInfo>)>,
+    sig_cache: HashMap<CacheKey, Option<crate::signature::SigInfo>>,
+    sig_pending: HashSet<CacheKey>,
     suspended: HashSet<u32>,
     history: HashMap<u32, Vec<(f32, u64, u64, u64)>>,
-    pinned: HashSet<u32>,
+    pinned: HashSet<String>,
     last_pid: Option<u32>,
     restored: bool,
     list_mode: ListMode,
@@ -250,12 +237,34 @@ pub struct AppView {
     _poll: Task<()>,
 }
 
+/// Cache keyed by (pid, start_time) so PID recycling never serves stale data.
+type CacheKey = (u32, u64);
+
 impl AppView {
+    fn is_pinned(&self, p: &ProcInfo) -> bool {
+        p.exe
+            .as_ref()
+            .is_some_and(|e| self.pinned.contains(&e.to_string_lossy().to_lowercase()))
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = crate::settings::load();
         let interval = Duration::from_millis(settings.interval() as u64);
-        let (worker, rx) = collect::spawn_worker();
+        let interval_ms = settings.interval();
+        let (worker, rx) = collect::spawn_worker(interval_ms);
         let (dns_tx, dns_rx) = mpsc::channel();
+        // Single DNS worker thread: one getnameinfo at a time, no thread storm.
+        let (dns_queue_tx, dns_queue_rx) = mpsc::channel::<IpAddr>();
+        {
+            let tx = dns_tx.clone();
+            std::thread::spawn(move || {
+                while let Ok(ip) = dns_queue_rx.recv() {
+                    if tx.send((ip, crate::dns::reverse_lookup(ip))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         let (version_tx, version_rx) = mpsc::channel();
         let (detail_tx, detail_rx) = mpsc::channel();
         let (hash_tx, hash_rx) = mpsc::channel();
@@ -340,12 +349,12 @@ impl AppView {
             },
         ));
 
-        let interval_ms = settings.interval();
         let poll = cx.spawn(async move |this, cx: &mut AsyncApp| loop {
             cx.background_executor().timer(interval).await;
             let _ = this.update(cx, |this, cx| {
-                this.drain();
-                cx.notify();
+                if this.drain() {
+                    cx.notify();
+                }
             });
         });
 
@@ -371,7 +380,7 @@ impl AppView {
             sort: settings.sort.unwrap_or(SortKey::Name),
             selected: None,
             dns_rx,
-            dns_tx,
+            dns_queue_tx,
             dns_cache: HashMap::new(),
             dns_pending: HashSet::new(),
             version_rx,
@@ -420,10 +429,14 @@ impl AppView {
         view
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(snap) = self.rx.try_recv() {
+            changed = true;
             if self.last_taken != Some(snap.taken_at) {
                 self.last_taken = Some(snap.taken_at);
+                let alive: HashSet<u32> = snap.processes.iter().map(|p| p.pid).collect();
+                self.history.retain(|pid, _| alive.contains(pid));
                 for p in &snap.processes {
                     let entry = self.history.entry(p.pid).or_default();
                     entry.push((p.cpu, p.memory, p.disk_read, p.disk_written));
@@ -449,29 +462,35 @@ impl AppView {
             }
         }
         while let Ok((ip, host)) = self.dns_rx.try_recv() {
+            changed = true;
             self.dns_pending.remove(&ip);
             self.dns_cache.insert(ip, host);
         }
-        while let Ok((pid, v)) = self.version_rx.try_recv() {
-            self.version_pending.remove(&pid);
-            self.version_cache.insert(pid, v);
+        while let Ok((key, v)) = self.version_rx.try_recv() {
+            changed = true;
+            self.version_pending.remove(&key);
+            self.version_cache.insert(key, v);
         }
-        while let Ok((pid, d)) = self.detail_rx.try_recv() {
-            self.detail_pending.remove(&pid);
-            self.detail_cache.insert(pid, d);
+        while let Ok((key, d)) = self.detail_rx.try_recv() {
+            changed = true;
+            self.detail_pending.remove(&key);
+            self.detail_cache.insert(key, d);
         }
-        while let Ok((pid, h)) = self.hash_rx.try_recv() {
-            self.hash_pending.remove(&pid);
-            self.hash_cache.insert(pid, h);
+        while let Ok((key, h)) = self.hash_rx.try_recv() {
+            changed = true;
+            self.hash_pending.remove(&key);
+            self.hash_cache.insert(key, h);
         }
-        while let Ok((pid, s)) = self.sig_rx.try_recv() {
-            self.sig_pending.remove(&pid);
-            self.sig_cache.insert(pid, s);
+        while let Ok((key, s)) = self.sig_rx.try_recv() {
+            changed = true;
+            self.sig_pending.remove(&key);
+            self.sig_cache.insert(key, s);
         }
         if let Some(snap) = &self.snapshot {
             let sockets = snap.sockets.clone();
             self.queue_dns(&sockets);
         }
+        changed
     }
 
     fn queue_dns(&mut self, sockets: &[SocketInfo]) {
@@ -486,30 +505,32 @@ impl AppView {
                 if self.dns_cache.contains_key(&ip) || !self.dns_pending.insert(ip) {
                     continue;
                 }
-                dns::spawn_lookup(ip, self.dns_tx.clone());
+                let _ = self.dns_queue_tx.send(ip);
             }
         }
     }
 
     fn request_version(&mut self, p: &ProcInfo) {
         let Some(exe) = p.exe.clone() else { return };
-        let pid = p.pid;
-        if self.version_cache.contains_key(&pid) || !self.version_pending.insert(pid) {
+        let key: CacheKey = (p.pid, p.start_time);
+        if self.version_cache.contains_key(&key) || !self.version_pending.insert(key) {
             return;
         }
         let tx = self.version_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send((pid, collect::file_version(&exe)));
+            let _ = tx.send((key, collect::file_version(&exe)));
         });
     }
 
-    fn request_detail(&mut self, pid: u32) {
-        if self.detail_cache.contains_key(&pid) || !self.detail_pending.insert(pid) {
+    fn request_detail(&mut self, p: &ProcInfo) {
+        let key: CacheKey = (p.pid, p.start_time);
+        if self.detail_cache.contains_key(&key) || !self.detail_pending.insert(key) {
             return;
         }
         let tx = self.detail_tx.clone();
+        let pid = p.pid;
         std::thread::spawn(move || {
-            let _ = tx.send((pid, crate::detail::collect_detail(pid)));
+            let _ = tx.send((key, crate::detail::collect_detail(pid)));
         });
     }
 
@@ -525,25 +546,24 @@ impl AppView {
         {
             self.request_version(&p);
             self.request_fingerprint(&p);
+            self.request_detail(&p);
         }
-        self.request_detail(pid);
     }
 
     fn request_fingerprint(&mut self, p: &ProcInfo) {
         let Some(exe) = p.exe.clone() else { return };
-        let pid = p.pid;
-        if self.hash_cache.contains_key(&pid) || !self.hash_pending.insert(pid) {
-            return;
+        let key: CacheKey = (p.pid, p.start_time);
+        if !self.hash_cache.contains_key(&key) && self.hash_pending.insert(key) {
+            let tx = self.hash_tx.clone();
+            let exe_hash = exe.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send((key, crate::sha256::file(&exe_hash)));
+            });
         }
-        let tx = self.hash_tx.clone();
-        let exe_hash = exe.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send((pid, crate::sha256::file(&exe_hash)));
-        });
-        if !self.sig_cache.contains_key(&pid) && self.sig_pending.insert(pid) {
+        if !self.sig_cache.contains_key(&key) && self.sig_pending.insert(key) {
             let tx = self.sig_tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send((pid, crate::signature::verify(&exe)));
+                let _ = tx.send((key, crate::signature::verify(&exe)));
             });
         }
     }
@@ -565,13 +585,14 @@ impl AppView {
             &self.net_state,
         );
         if !self.pinned.is_empty() {
-            v.sort_by_key(|p| (!self.pinned.contains(&p.pid), p.pid));
+            // Stable: pinned first, the active sort order is preserved.
+            v.sort_by_key(|p| !self.is_pinned(p));
         }
         v
     }
 
     fn save_settings(&self) {
-        let pinned: Vec<u32> = self.pinned.iter().copied().collect();
+        let pinned: Vec<String> = self.pinned.iter().cloned().collect();
         crate::settings::save(
             self.dark,
             self.sort,
@@ -809,14 +830,9 @@ impl AppView {
                     visible_count,
                     cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
                         let visible = this.visible_processes();
-                        let parents: HashMap<u32, Option<u32>> = this
-                            .snapshot
-                            .as_ref()
-                            .map(|s| s.processes.iter().map(|p| (p.pid, p.ppid)).collect())
-                            .unwrap_or_default();
                         range
                             .filter_map(|i| visible.get(i))
-                            .map(|p| this.proc_row(p, depth_of(p.pid, &parents), cx))
+                            .map(|p| this.proc_row(p, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -933,100 +949,102 @@ impl AppView {
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).small()),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Trier"),
-                            )
-                            .child(sort_row),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Input::new(&self.cpu_min_input)
-                                    .cleanable(true)
-                                    .w(gpui_kit::px(112.)),
-                            )
-                            .child(
-                                Input::new(&self.mem_min_input)
-                                    .cleanable(true)
-                                    .w(gpui_kit::px(128.)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Input::new(&self.net_port_input)
-                                    .cleanable(true)
-                                    .w(gpui_kit::px(72.)),
-                            )
-                            .child(
-                                Input::new(&self.net_ip_input)
-                                    .cleanable(true)
-                                    .w(gpui_kit::px(110.)),
-                            )
-                            .child(
-                                Input::new(&self.net_state_input)
-                                    .cleanable(true)
-                                    .w(gpui_kit::px(104.)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Filtre"),
-                            )
-                            .children(
-                                [
-                                    ListFilter::All,
-                                    ListFilter::Network,
-                                    ListFilter::Listen,
-                                    ListFilter::Conns,
-                                    ListFilter::Denied,
-                                ]
-                                .into_iter()
-                                .map(|f| {
-                                    Button::new(format!("filter-{}", f.name()))
-                                        .small()
-                                        .selected(self.filter == f)
-                                        .label(f.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.filter = f;
-                                            this.save_settings();
-                                            cx.notify();
-                                        }))
-                                        .into_any_element()
-                                }),
-                            ),
-                    ),
+                    .when(self.list_mode == ListMode::Processes, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Trier"),
+                                )
+                                .child(sort_row),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Input::new(&self.cpu_min_input)
+                                        .cleanable(true)
+                                        .w(gpui_kit::px(112.)),
+                                )
+                                .child(
+                                    Input::new(&self.mem_min_input)
+                                        .cleanable(true)
+                                        .w(gpui_kit::px(128.)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Input::new(&self.net_port_input)
+                                        .cleanable(true)
+                                        .w(gpui_kit::px(72.)),
+                                )
+                                .child(
+                                    Input::new(&self.net_ip_input)
+                                        .cleanable(true)
+                                        .w(gpui_kit::px(110.)),
+                                )
+                                .child(
+                                    Input::new(&self.net_state_input)
+                                        .cleanable(true)
+                                        .w(gpui_kit::px(104.)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .flex_wrap()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Filtre"),
+                                )
+                                .children(
+                                    [
+                                        ListFilter::All,
+                                        ListFilter::Network,
+                                        ListFilter::Listen,
+                                        ListFilter::Conns,
+                                        ListFilter::Denied,
+                                    ]
+                                    .into_iter()
+                                    .map(|f| {
+                                        Button::new(format!("filter-{}", f.name()))
+                                            .small()
+                                            .selected(self.filter == f)
+                                            .label(f.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.filter = f;
+                                                this.save_settings();
+                                                cx.notify();
+                                            }))
+                                            .into_any_element()
+                                    }),
+                                ),
+                        )
+                    }),
             )
             .child(list)
     }
 
-    fn proc_row(&self, p: &ProcInfo, depth: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn proc_row(&self, p: &ProcInfo, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected == Some(p.pid);
         let pid = p.pid;
         let mut row = div()
@@ -1048,18 +1066,12 @@ impl AppView {
             row = row.bg(cx.theme().secondary);
         }
         row = row.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_1()
-                .items_center()
-                .child(div().w(gpui_kit::px(16.0 * depth as f32)))
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(shorten(&p.name, 40)),
-                ),
+            div().flex().flex_row().gap_1().items_center().child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shorten(&p.name, 40)),
+            ),
         );
         row = row.child(
             div()
@@ -1072,7 +1084,7 @@ impl AppView {
                     p.cpu
                 )),
         );
-        if self.pinned.contains(&p.pid) {
+        if self.is_pinned(p) {
             row = row.child(pill("Épinglé".to_string(), cx));
         }
         if p.listen_count > 0 || p.conn_count > 0 || p.access_denied {
@@ -1249,8 +1261,8 @@ impl AppView {
         };
         let sockets = self.sockets_for(pid);
         let services = self.services_for(pid);
-        let version = self.version_cache.get(&pid).cloned();
-        let detail = self.detail_cache.get(&pid).cloned();
+        let version = self.version_cache.get(&(pid, p.start_time)).cloned();
+        let detail = self.detail_cache.get(&(pid, p.start_time)).cloned();
         let listens: Vec<&SocketInfo> = sockets.iter().filter(|s| s.is_listen).collect();
         let conns: Vec<&SocketInfo> = sockets.iter().filter(|s| !s.is_listen).collect();
 
@@ -1367,23 +1379,29 @@ impl AppView {
         let tree_count = crate::control::descendants(p.pid, &pairs).len();
         let kill_pid = p.pid;
         let kill_name = p.name.clone();
-        actions = actions.child(
-            Button::new("pin")
-                .label(if self.pinned.contains(&p.pid) {
-                    "Désépingler"
-                } else {
-                    "Épingler"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.pinned.contains(&pid) {
-                        this.pinned.remove(&pid);
+        let pin_key = p
+            .exe
+            .as_ref()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let is_pinned = self.is_pinned(&p);
+        if !pin_key.is_empty() {
+            actions = actions.child(
+                Button::new("pin")
+                    .label(if is_pinned {
+                        "Désépingler"
                     } else {
-                        this.pinned.insert(pid);
-                    }
-                    this.save_settings();
-                    cx.notify();
-                })),
-        );
+                        "Épingler"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.pinned.remove(&pin_key) {
+                            this.pinned.insert(pin_key.clone());
+                        }
+                        this.save_settings();
+                        cx.notify();
+                    })),
+            );
+        }
         if tree_count > 0 {
             let tree_pid = p.pid;
             let tree_name = p.name.clone();
@@ -1405,12 +1423,17 @@ impl AppView {
                             .on_ok({
                                 let pairs = pairs.clone();
                                 move |_, window, cx| {
-                                match crate::control::terminate_tree(pid, &pairs) {
-                                    Ok(n) => window.push_notification(
+                                let n = crate::control::terminate_tree(pid, &pairs);
+                                if n == 0 {
+                                    window.push_notification(
+                                        format!("Aucun processus terminé (PID {pid})."),
+                                        cx,
+                                    );
+                                } else {
+                                    window.push_notification(
                                         format!("{n} processus terminés (arbre du PID {pid})."),
                                         cx,
-                                    ),
-                                    Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                                    );
                                 }
                                 true
                             }
@@ -1458,7 +1481,7 @@ impl AppView {
                     };
                     let report = report::build_report(
                         &p,
-                        this.version_cache.get(&pid),
+                        this.version_cache.get(&(pid, p.start_time)),
                         &this.services_for(pid),
                         &this.sockets_for(pid),
                         &this.dns_cache,
@@ -1532,16 +1555,14 @@ impl AppView {
             Button::new("affinity-all")
                 .small()
                 .label("Tous les CPU")
-                .on_click(
-                    cx.listener(move |_, _, window, cx| {
-                        match crate::control::set_affinity(pid, usize::MAX) {
-                            Ok(()) => {
-                                window.push_notification(format!("PID {pid} : affinité libre."), cx)
-                            }
-                            Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                .on_click(cx.listener(
+                    move |_, _, window, cx| match crate::control::set_affinity_all(pid) {
+                        Ok(()) => {
+                            window.push_notification(format!("PID {pid} : affinité libre."), cx)
                         }
-                    }),
-                ),
+                        Err(e) => window.push_notification(format!("Échec : {e}"), cx),
+                    },
+                )),
         );
         for (id, label, json) in [
             ("export-txt", "Exporter .txt", false),
@@ -1559,20 +1580,20 @@ impl AppView {
                     let content = if json {
                         crate::export::build_json(
                             &p,
-                            this.version_cache.get(&pid),
+                            this.version_cache.get(&(pid, p.start_time)),
                             &this.services_for(pid),
                             &this.sockets_for(pid),
                             &this.dns_cache,
-                            this.detail_cache.get(&pid),
+                            this.detail_cache.get(&(pid, p.start_time)),
                         )
                     } else {
                         crate::export::build_txt(
                             &p,
-                            this.version_cache.get(&pid),
+                            this.version_cache.get(&(pid, p.start_time)),
                             &this.services_for(pid),
                             &this.sockets_for(pid),
                             &this.dns_cache,
-                            this.detail_cache.get(&pid),
+                            this.detail_cache.get(&(pid, p.start_time)),
                         )
                     };
                     match crate::export::write_export(pid, json, &content) {
@@ -1668,35 +1689,39 @@ impl AppView {
                 );
             }
         }
-        let hash = self.hash_cache.get(&pid).cloned().flatten();
-        let sig = self.sig_cache.get(&pid).cloned().flatten();
+        let hash = self.hash_cache.get(&(pid, p.start_time)).cloned().flatten();
+        let sig = self.sig_cache.get(&(pid, p.start_time)).cloned().flatten();
         let sig_label = match &sig {
             Some(s) if s.valid => match &s.signer {
                 Some(name) => format!("Signature Authenticode : valide · {name}"),
                 None => "Signature Authenticode : valide".to_string(),
             },
             Some(_) => "Signature Authenticode : invalide ou absente".to_string(),
-            None if self.sig_pending.contains(&pid) => {
+            None if self.sig_pending.contains(&(pid, p.start_time)) => {
                 "Signature : vérification en cours…".to_string()
             }
             None => "Signature Authenticode : inconnue".to_string(),
         };
         let mut identity_section = section("Identité", cx).child(identity);
-        if self.hash_cache.contains_key(&pid) || self.hash_pending.contains(&pid) {
+        if self.hash_cache.contains_key(&(pid, p.start_time))
+            || self.hash_pending.contains(&(pid, p.start_time))
+        {
             identity_section = identity_section.child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(match hash {
                         Some(h) => format!("SHA-256 : {}…", &h[..16.min(h.len())]),
-                        None if self.hash_pending.contains(&pid) => {
+                        None if self.hash_pending.contains(&(pid, p.start_time)) => {
                             "SHA-256 : calcul en cours…".to_string()
                         }
                         None => "SHA-256 : indisponible".to_string(),
                     }),
             );
         }
-        if self.sig_cache.contains_key(&pid) || self.sig_pending.contains(&pid) {
+        if self.sig_cache.contains_key(&(pid, p.start_time))
+            || self.sig_pending.contains(&(pid, p.start_time))
+        {
             identity_section = identity_section.child(
                 div()
                     .text_xs()
@@ -2001,7 +2026,7 @@ impl AppView {
             );
         }
         for s in services {
-            let running = s.state.contains("cours") || s.state.contains("Exécution");
+            let running = s.state == "En cours d'exécution";
             let paused = s.state == "En pause";
             let mut row = div()
                 .flex()
@@ -2403,6 +2428,19 @@ impl Render for AppView {
     }
 }
 
+/// Accepte les libellés anglais et français des états de socket.
+fn state_matches(state: &str, needle: &str) -> bool {
+    let s = state.to_lowercase();
+    let n = needle.to_lowercase();
+    let aliases: &[&str] = match s.as_str() {
+        "established" => &["established", "établi"],
+        "listen" => &["listen", "écoute"],
+        "time_wait" => &["time_wait", "time-wait"],
+        _ => &[],
+    };
+    s.contains(&n) || aliases.iter().any(|a| a.contains(&n))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_sort(
     processes: &[ProcInfo],
@@ -2438,7 +2476,7 @@ fn filter_sort(
                                 .to_lowercase()
                                 .contains(&net_ip))
                         && (net_state.is_empty()
-                            || s.state.unwrap_or("").to_lowercase().contains(&net_state))
+                            || state_matches(s.state.unwrap_or(""), &net_state))
                 });
                 if !ok {
                     return false;

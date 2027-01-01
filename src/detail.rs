@@ -78,13 +78,15 @@ fn thread_count(_pid: u32) -> Option<u32> {
 }
 
 fn priority_name(class: u32) -> String {
+    // Valeurs winnt.h : IDLE 0x40, NORMAL 0x20, HIGH 0x80, REALTIME 0x100,
+    // BELOW_NORMAL 0x4000, ABOVE_NORMAL 0x8000.
     match class {
-        0x0000_0000 => "Normale",
-        0x0000_0040 => "Élevée",
-        0x0000_0080 => "Temps réel",
-        0x0001_0000 => "Inactif",
-        0x0000_2000 => "Inférieure à normale",
-        0x0000_4000 => "Supérieure à normale",
+        0x40 => "Inactif",
+        0x20 => "Normale",
+        0x80 => "Élevée",
+        0x100 => "Temps réel",
+        0x4000 => "Inférieure à normale",
+        0x8000 => "Supérieure à normale",
         _ => "Inconnue",
     }
     .to_owned()
@@ -104,11 +106,12 @@ pub fn collect_detail(pid: u32) -> ProcessDetail {
         };
         use windows::Win32::System::Threading::{
             GetPriorityClass, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_INFORMATION,
-            PROCESS_VM_READ,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
         };
         let handle =
             unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) }
-                .or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) });
+                .or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) })
+                .or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) });
         match handle {
             Ok(h) => {
                 let mut counters = PROCESS_MEMORY_COUNTERS_EX {

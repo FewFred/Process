@@ -9,7 +9,8 @@ pub struct Settings {
     pub sort: Option<SortKey>,
     pub filter: Option<ListFilter>,
     pub interval_ms: u32,
-    pub pinned: Vec<u32>,
+    /// Chemins d'exécutables épinglés (stables, contrairement aux PID recyclés).
+    pub pinned: Vec<String>,
     pub last_pid: Option<u32>,
     pub window_w: u32,
     pub window_h: u32,
@@ -49,11 +50,11 @@ pub fn parse(text: &str) -> Settings {
             }
             "sort" => settings.sort = SortKey::parse(value.trim()),
             "interval" => settings.interval_ms = value.trim().parse().unwrap_or(0),
-            "pinned" => {
-                settings.pinned = value
-                    .split(',')
-                    .filter_map(|v| v.trim().parse().ok())
-                    .collect();
+            "pin" => {
+                let v = value.trim();
+                if !v.is_empty() && !settings.pinned.contains(&v.to_owned()) {
+                    settings.pinned.push(v.to_owned());
+                }
             }
             "last_pid" => settings.last_pid = value.trim().parse().ok(),
             "window_w" => settings.window_w = value.trim().parse().unwrap_or(0),
@@ -76,20 +77,18 @@ pub fn save(
     sort: SortKey,
     filter: ListFilter,
     interval_ms: u32,
-    pinned: &[u32],
+    pinned: &[String],
     last_pid: Option<u32>,
 ) {
     let Some(p) = path() else { return };
     let mut lines = format!(
-        "dark={dark}\nfilter={}\nsort={}\ninterval={interval_ms}\npinned={}\n",
+        "dark={dark}\nfilter={}\nsort={}\ninterval={interval_ms}\n",
         filter.name(),
         sort.name(),
-        pinned
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
     );
+    for pin in pinned {
+        lines.push_str(&format!("pin={pin}\n"));
+    }
     if let Some(pid) = last_pid {
         lines.push_str(&format!("last_pid={pid}\n"));
     }
@@ -131,13 +130,13 @@ mod tests {
     #[test]
     fn parses_all_keys() {
         let s = parse(
-            "dark=true\nfilter=conns\nsort=cpu\ninterval=500\npinned=1,42,7\nlast_pid=42\nwindow_w=1280\nwindow_h=800\n",
+            "dark=true\nfilter=conns\nsort=cpu\ninterval=500\npin=C:\\a\\b.exe\npin=C:\\c.exe\nlast_pid=42\nwindow_w=1280\nwindow_h=800\n",
         );
         assert!(s.dark);
         assert_eq!(s.filter, Some(ListFilter::Conns));
         assert_eq!(s.sort, Some(SortKey::Cpu));
         assert_eq!(s.interval(), 500);
-        assert_eq!(s.pinned, vec![1, 42, 7]);
+        assert_eq!(s.pinned, vec!["C:\\a\\b.exe", "C:\\c.exe"]);
         assert_eq!(s.last_pid, Some(42));
         assert_eq!((s.window_w, s.window_h), (1280, 800));
     }

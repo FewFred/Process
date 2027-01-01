@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime};
 
-use sysinfo::{Pid, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::model::{FileVersion, ProcInfo, ServiceInfo, Snapshot, SocketInfo};
 
@@ -254,71 +254,56 @@ fn state_fr(code: u32) -> String {
     }
 }
 
-fn query_description(h: windows::Win32::System::Services::SC_HANDLE, name: &str) -> Option<String> {
+fn query_description(svc: windows::Win32::System::Services::SC_HANDLE) -> Option<String> {
     use windows::Win32::System::Services::{
-        CloseServiceHandle, OpenServiceW, QueryServiceConfig2W, SERVICE_CONFIG_DESCRIPTION,
-        SERVICE_DESCRIPTIONW, SERVICE_QUERY_CONFIG,
+        QueryServiceConfig2W, SERVICE_CONFIG_DESCRIPTION, SERVICE_DESCRIPTIONW,
     };
-    // h is SCM handle here; need OpenServiceW on it.
-    let w = wide(name);
-    let svc =
-        unsafe { OpenServiceW(h, windows::core::PCWSTR(w.as_ptr()), SERVICE_QUERY_CONFIG) }.ok()?;
     let mut needed = 0u32;
     let _ = unsafe { QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, None, &mut needed) };
     if needed == 0 {
-        let _ = unsafe { CloseServiceHandle(svc) };
         return None;
     }
     let mut buf = vec![0u8; needed as usize];
     let r = unsafe {
         QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, Some(&mut buf), &mut needed)
     };
-    let _ = unsafe { CloseServiceHandle(svc) };
     r.ok()?;
-    let desc = unsafe { &*(buf.as_ptr() as *const SERVICE_DESCRIPTIONW) };
+    let desc = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const SERVICE_DESCRIPTIONW) };
     pwstr_to_string(desc.lpDescription)
 }
 
 fn start_type_fr(code: u32) -> String {
+    // winserv.h : BOOT=0, SYSTEM=1, AUTO=2, DEMAND=3, DISABLED=4.
     match code {
-        0 => "Système".to_owned(),
-        1 => "Automatique".to_owned(),
-        2 => "Manuelle".to_owned(),
-        3 => "Désactivé".to_owned(),
-        4 => "Défaillance".to_owned(),
+        0 => "Démarrage".to_owned(),
+        1 => "Système".to_owned(),
+        2 => "Automatique".to_owned(),
+        3 => "Manuelle".to_owned(),
+        4 => "Désactivé".to_owned(),
         _ => "Inconnu".to_owned(),
     }
 }
 
 #[cfg(windows)]
 fn query_config(
-    h: windows::Win32::System::Services::SC_HANDLE,
-    name: &str,
+    svc: windows::Win32::System::Services::SC_HANDLE,
 ) -> (Option<String>, Option<String>, Option<String>, Vec<String>) {
-    use windows::Win32::System::Services::{
-        CloseServiceHandle, OpenServiceW, QueryServiceConfigW, SERVICE_QUERY_CONFIG,
-    };
-    let w = wide(name);
-    let Ok(svc) =
-        (unsafe { OpenServiceW(h, windows::core::PCWSTR(w.as_ptr()), SERVICE_QUERY_CONFIG) })
-    else {
-        return (None, None, None, Vec::new());
-    };
+    use windows::Win32::System::Services::QueryServiceConfigW;
     let mut needed = 0u32;
     let _ = unsafe { QueryServiceConfigW(svc, None, 0, &mut needed) };
     if needed == 0 {
-        let _ = unsafe { CloseServiceHandle(svc) };
         return (None, None, None, Vec::new());
     }
     let mut buf = vec![0u8; needed as usize];
     let ok =
         unsafe { QueryServiceConfigW(svc, Some(buf.as_mut_ptr() as *mut _), needed, &mut needed) };
-    let _ = unsafe { CloseServiceHandle(svc) };
     if ok.is_err() {
         return (None, None, None, Vec::new());
     }
     let cfg = unsafe {
-        &*(buf.as_ptr() as *const windows::Win32::System::Services::QUERY_SERVICE_CONFIGW)
+        std::ptr::read_unaligned(
+            buf.as_ptr() as *const windows::Win32::System::Services::QUERY_SERVICE_CONFIGW
+        )
     };
     let deps = if cfg.lpDependencies.is_null() {
         Vec::new()
@@ -405,7 +390,7 @@ fn collect_services(
         let max = buf.len() / size;
         for i in 0..n.min(max) {
             let e = unsafe {
-                &*(buf.as_ptr().add(i * size)
+                std::ptr::read_unaligned(buf.as_ptr().add(i * size)
                     as *const windows::Win32::System::Services::ENUM_SERVICE_STATUS_PROCESSW)
             };
             let name = pwstr_to_string(e.lpServiceName).unwrap_or_default();
@@ -418,14 +403,32 @@ fn collect_services(
             let meta = if let Some(m) = cache.get(&name) {
                 m.clone()
             } else {
-                let description = query_description(scm, &name);
-                let (start_type, account, binary_path, dependencies) = query_config(scm, &name);
-                let m = SvcMeta {
-                    description,
-                    start_type,
-                    account,
-                    binary_path,
-                    dependencies,
+                use windows::Win32::System::Services::{
+                    CloseServiceHandle, OpenServiceW, SERVICE_QUERY_CONFIG,
+                };
+                let w = wide(&name);
+                let m = match unsafe {
+                    OpenServiceW(scm, windows::core::PCWSTR(w.as_ptr()), SERVICE_QUERY_CONFIG)
+                } {
+                    Ok(svc) => {
+                        let description = query_description(svc);
+                        let (start_type, account, binary_path, dependencies) = query_config(svc);
+                        let _ = unsafe { CloseServiceHandle(svc) };
+                        SvcMeta {
+                            description,
+                            start_type,
+                            account,
+                            binary_path,
+                            dependencies,
+                        }
+                    }
+                    Err(_) => SvcMeta {
+                        description: None,
+                        start_type: None,
+                        account: None,
+                        binary_path: None,
+                        dependencies: Vec::new(),
+                    },
                 };
                 cache.insert(name.clone(), m.clone());
                 m
@@ -490,10 +493,11 @@ fn ver_query_string(block: *const c_void, subblock: &str) -> Option<String> {
     let mut len: u32 = 0;
     let ok =
         unsafe { VerQueryValueW(block, windows::core::PCWSTR(w.as_ptr()), &mut ptr, &mut len) };
-    if !ok.as_bool() || ptr.is_null() || len < 2 {
+    if !ok.as_bool() || ptr.is_null() || len == 0 {
         return None;
     }
-    let count = (len / 2) as usize;
+    // len est un nombre de WCHAR, pas d'octets.
+    let count = len as usize;
     let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, count) };
     let end = slice.iter().position(|&c| c == 0).unwrap_or(count);
     let s = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
@@ -554,8 +558,7 @@ pub fn file_version(path: &Path) -> FileVersion {
                 && !ptr.is_null()
                 && len >= 4
             {
-                let words =
-                    unsafe { std::slice::from_raw_parts(ptr as *const u16, (len / 2) as usize) };
+                let words = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
                 for pair in words.as_chunks::<2>().0 {
                     prefixes.push(format!(
                         "\\StringFileInfo\\{:04x}{:04x}\\",
@@ -606,10 +609,10 @@ pub fn terminate_process(pid: u32) -> Result<(), String> {
 }
 
 pub fn open_file_location(path: &Path) {
-    // explorer /select, needs the argument as a single string.
-    let _ = std::process::Command::new("explorer")
-        .arg(format!("/select,\"{}\"", path.display()))
-        .spawn();
+    // /select,chemin : un seul argument, sans guillemets intégrés.
+    let arg = format!("/select,{}", path.display());
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer").raw_arg(&arg).spawn();
 }
 
 // ---------- Worker ----------
@@ -618,25 +621,30 @@ pub struct Worker {
     pub paused: std::sync::Arc<AtomicBool>,
 }
 
-pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
+pub fn spawn_worker(interval_ms: u32) -> (Worker, Receiver<Snapshot>) {
     let (tx, rx): (Sender<Snapshot>, Receiver<Snapshot>) = mpsc::channel();
     let paused = std::sync::Arc::new(AtomicBool::new(false));
     let paused_w = paused.clone();
     std::thread::spawn(move || {
-        let mut sys = System::new_all();
+        let mut sys = System::new();
         let mut svc_cache: HashMap<String, SvcMeta> = HashMap::new();
         loop {
-            // Wait 2 s in slices so Pause takes effect promptly.
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(100));
-                if paused_w.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
             if paused_w.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            sys.refresh_all();
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing()
+                    .with_cpu()
+                    .with_memory()
+                    .with_disk_usage()
+                    .with_exe(UpdateKind::OnlyIfNotSet)
+                    .with_cmd(UpdateKind::OnlyIfNotSet)
+                    .with_environ(UpdateKind::OnlyIfNotSet)
+                    .with_user(UpdateKind::OnlyIfNotSet),
+            );
             let (sockets, mut errors) = collect_sockets();
             let (services, all_services) = collect_services(&mut svc_cache);
             let (by_pid_listen, by_pid_conn) = aggregate_counts(&sockets);
@@ -660,12 +668,13 @@ pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
                         cpu: p.cpu_usage(),
                         memory: p.memory(),
                         virtual_memory: p.virtual_memory(),
-                        accumulated_cpu_time: p.accumulated_cpu_time(),
+                        // sysinfo Windows : (user+sys) / 10^7, en millisecondes.
+                        accumulated_cpu_time: p.accumulated_cpu_time() / 1000,
                         run_time: p.run_time(),
                         start_time: p.start_time(),
                         disk_read: p.disk_usage().total_read_bytes,
                         disk_written: p.disk_usage().total_written_bytes,
-                        user_id: p.user_id().map(|u| format!("{u:?}")),
+                        user_id: p.user_id().map(|u| u.to_string()),
                         session_id: p.session_id().map(|v| v.as_u32()),
                         environ: p
                             .environ()
@@ -691,13 +700,16 @@ pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
             if tx.send(snap).is_err() {
                 break;
             }
+            // Wait `interval_ms` in slices so Pause takes effect promptly.
+            let mut waited = 0u32;
+            while waited < interval_ms {
+                std::thread::sleep(Duration::from_millis(100));
+                waited += 100;
+            }
         }
     });
     (Worker { paused }, rx)
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Pid) {}
 
 #[cfg(test)]
 mod tests {
@@ -728,8 +740,11 @@ mod tests {
 
     #[test]
     fn start_type_fr_known_codes() {
-        assert_eq!(start_type_fr(1).as_str(), "Automatique");
-        assert_eq!(start_type_fr(3).as_str(), "Désactivé");
+        assert_eq!(start_type_fr(0).as_str(), "Démarrage");
+        assert_eq!(start_type_fr(1).as_str(), "Système");
+        assert_eq!(start_type_fr(2).as_str(), "Automatique");
+        assert_eq!(start_type_fr(3).as_str(), "Manuelle");
+        assert_eq!(start_type_fr(4).as_str(), "Désactivé");
         assert_eq!(start_type_fr(99).as_str(), "Inconnu");
     }
 }

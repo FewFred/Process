@@ -1,5 +1,4 @@
 use std::net::IpAddr;
-use std::sync::mpsc::Sender;
 
 /// Reverse DNS via getnameinfoW. Buffer layout is a raw sockaddr_in / sockaddr_in6,
 /// so no WinSock union types are needed.
@@ -8,35 +7,54 @@ pub fn reverse_lookup(ip: IpAddr) -> Option<String> {
     {
         use std::sync::OnceLock;
         use windows::Win32::Networking::WinSock::{
-            getnameinfo, socklen_t, WSAStartup, SOCKADDR, WSADATA,
+            getnameinfo, socklen_t, WSAStartup, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR,
+            IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6, WSADATA,
         };
         static INIT: OnceLock<()> = OnceLock::new();
         INIT.get_or_init(|| unsafe {
             let mut data = WSADATA::default();
             let _ = WSAStartup(2, &mut data);
         });
-        let mut addr: [u8; 28] = [0; 28];
-        let len: i32 = match ip {
+        let mut node = vec![0u8; 256];
+        let r = match ip {
             IpAddr::V4(v4) => {
-                addr[0..2].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
-                addr[4..8].copy_from_slice(&v4.octets());
-                16
+                let addr = SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(v4.octets()),
+                        },
+                    },
+                    ..Default::default()
+                };
+                unsafe {
+                    getnameinfo(
+                        &addr as *const SOCKADDR_IN as *const _,
+                        socklen_t(std::mem::size_of::<SOCKADDR_IN>() as i32),
+                        Some(&mut node),
+                        None,
+                        0,
+                    )
+                }
             }
             IpAddr::V6(v6) => {
-                addr[0..2].copy_from_slice(&23u16.to_ne_bytes()); // AF_INET6
-                addr[8..24].copy_from_slice(&v6.octets());
-                28
+                let addr = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 { Byte: v6.octets() },
+                    },
+                    ..Default::default()
+                };
+                unsafe {
+                    getnameinfo(
+                        &addr as *const SOCKADDR_IN6 as *const _,
+                        socklen_t(std::mem::size_of::<SOCKADDR_IN6>() as i32),
+                        Some(&mut node),
+                        None,
+                        0,
+                    )
+                }
             }
-        };
-        let mut node = vec![0u8; 256];
-        let r = unsafe {
-            getnameinfo(
-                addr.as_ptr() as *const SOCKADDR,
-                socklen_t(len),
-                Some(&mut node),
-                None,
-                0,
-            )
         };
         if r != 0 {
             return None;
@@ -85,12 +103,6 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || s[0] == 0x2001 && s[1] == 0x0db8) // documentation
         }
     }
-}
-
-pub fn spawn_lookup(ip: IpAddr, tx: Sender<(IpAddr, Option<String>)>) {
-    std::thread::spawn(move || {
-        let _ = tx.send((ip, reverse_lookup(ip)));
-    });
 }
 
 #[cfg(test)]
