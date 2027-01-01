@@ -9,27 +9,23 @@ use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable, WindowExt,
-};
-use gpui_kit::{
-    AppContext as _, AsyncApp, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
-    Subscription, Task, Window, div,
-};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::Styled as _;
+use gpui_kit::{
+    div, uniform_list, AppContext as _, AsyncApp, Context, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement as _, Subscription, Task, Window,
+};
 
 use crate::collect::{self, Worker};
 use crate::dns;
-use crate::model::{
-    fmt_mem, FileVersion, ProcessDetail, ProcInfo, Snapshot, SocketInfo,
-};
+use crate::model::{fmt_mem, FileVersion, ProcInfo, ProcessDetail, Snapshot, SocketInfo};
 use crate::ports;
 use crate::report;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SortKey {
+pub(crate) enum SortKey {
     Name,
     Pid,
     Cpu,
@@ -48,6 +44,27 @@ impl SortKey {
         }
     }
 
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Pid => "pid",
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+            Self::Listen => "listen",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s {
+            "name" => Some(Self::Name),
+            "pid" => Some(Self::Pid),
+            "cpu" => Some(Self::Cpu),
+            "memory" => Some(Self::Memory),
+            "listen" => Some(Self::Listen),
+            _ => None,
+        }
+    }
+
     fn id(self) -> &'static str {
         match self {
             Self::Name => "sort-name",
@@ -63,10 +80,12 @@ fn shorten(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_owned()
     } else {
-        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>())
+        format!(
+            "{}…",
+            s.chars().take(n.saturating_sub(1)).collect::<String>()
+        )
     }
 }
-
 
 pub struct AppView {
     worker: Worker,
@@ -98,6 +117,7 @@ pub struct AppView {
 
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = crate::settings::load();
         let (worker, rx) = collect::spawn_worker();
         let (dns_tx, dns_rx) = mpsc::channel();
         let (version_tx, version_rx) = mpsc::channel();
@@ -106,41 +126,38 @@ impl AppView {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Rechercher un nom, un PID, un chemin…")
         });
-        let module_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Filtrer une DLL ou un chemin…")
-        });
+        let module_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer une DLL ou un chemin…"));
 
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe_in(&search, window, |this, state, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.query = state.read(cx).value().to_string();
-                cx.notify();
-            }
-        }));
-        subscriptions.push(cx.subscribe_in(
-            &module_search,
-            window,
-            |this, state, event, _, cx| {
+        subscriptions.push(
+            cx.subscribe_in(&search, window, |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe_in(&module_search, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.module_query = state.read(cx).value().to_string();
                     cx.notify();
                 }
-            },
-        ));
+            }),
+        );
 
-        let poll = cx.spawn(async move |this, cx: &mut AsyncApp| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.drain();
-                    cx.notify();
-                });
-            }
+        let poll = cx.spawn(async move |this, cx: &mut AsyncApp| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.drain();
+                cx.notify();
+            });
         });
 
-        Self {
+        let view = Self {
             worker,
             rx,
             snapshot: None,
@@ -148,8 +165,8 @@ impl AppView {
             module_search,
             query: String::new(),
             module_query: String::new(),
-            only_network: false,
-            sort: SortKey::Name,
+            only_network: settings.only_network,
+            sort: settings.sort.unwrap_or(SortKey::Name),
             selected: None,
             dns_rx,
             dns_tx,
@@ -163,10 +180,12 @@ impl AppView {
             detail_tx,
             detail_cache: HashMap::new(),
             detail_pending: HashSet::new(),
-            dark: false,
+            dark: settings.dark,
             _subscriptions: subscriptions,
             _poll: poll,
-        }
+        };
+        theme_mode(view.dark, cx);
+        view
     }
 
     fn drain(&mut self) {
@@ -197,7 +216,7 @@ impl AppView {
                 let Ok(ip) = ip_s.parse::<IpAddr>() else {
                     continue;
                 };
-                if ip.is_loopback() || ip.is_unspecified() {
+                if !dns::is_public_ip(ip) {
                     continue;
                 }
                 if self.dns_cache.contains_key(&ip) || !self.dns_pending.insert(ip) {
@@ -246,36 +265,11 @@ impl AppView {
         let Some(snap) = &self.snapshot else {
             return Vec::new();
         };
-        let q = self.query.trim().to_lowercase();
-        let mut v: Vec<ProcInfo> = snap
-            .processes
-            .iter()
-            .filter(|p| {
-                if self.only_network && p.listen_count + p.conn_count == 0 {
-                    return false;
-                }
-                q.is_empty()
-                    || p.name.to_lowercase().contains(&q)
-                    || p.pid.to_string().contains(&q)
-                    || p.exe
-                        .as_ref()
-                        .map(|e| e.to_string_lossy().to_lowercase().contains(&q))
-                        .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        match self.sort {
-            SortKey::Name => v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-            SortKey::Pid => v.sort_by_key(|p| p.pid),
-            SortKey::Cpu => v.sort_by(|a, b| {
-                b.cpu
-                    .partial_cmp(&a.cpu)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            SortKey::Memory => v.sort_by_key(|p| std::cmp::Reverse(p.memory)),
-            SortKey::Listen => v.sort_by_key(|p| std::cmp::Reverse(p.listen_count)),
-        }
-        v
+        filter_sort(&snap.processes, &self.query, self.only_network, self.sort)
+    }
+
+    fn save_settings(&self) {
+        crate::settings::save(self.dark, self.sort, self.only_network);
     }
 
     fn sockets_for(&self, pid: u32) -> Vec<SocketInfo> {
@@ -295,7 +289,12 @@ impl AppView {
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let paused = self.worker.paused.load(Ordering::Relaxed);
         let is_admin = self.snapshot.as_ref().map(|s| s.is_admin).unwrap_or(false);
-        let count = self.snapshot.as_ref().map(|s| s.processes.len()).unwrap_or(0);
+        let count = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.processes.len())
+            .unwrap_or(0);
+        let errors = self.snapshot.as_ref().map(|s| s.errors.len()).unwrap_or(0);
         let age = self
             .snapshot
             .as_ref()
@@ -318,22 +317,34 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("INSPECTEUR DE PROCESSUS"))
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Process Inspector")),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("INSPECTEUR DE PROCESSUS"),
+                    )
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Process Inspector"),
+                    ),
             )
+            .child(div().size_2().rounded_full().bg(if paused {
+                cx.theme().warning
+            } else {
+                cx.theme().success
+            }))
             .child(
                 div()
-                    .size_2()
-                    .rounded_full()
-                    .bg(if paused { cx.theme().warning } else { cx.theme().success }),
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if paused {
+                        "En pause".to_string()
+                    } else {
+                        format!("{count} processus · MAJ il y a {age} s")
+                    }),
             )
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
-                if paused {
-                    "En pause".to_string()
-                } else {
-                    format!("{count} processus · MAJ il y a {age} s")
-                },
-            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -343,9 +354,30 @@ impl AppView {
                     .rounded_full()
                     .border_1()
                     .border_color(cx.theme().border)
-                    .text_color(if is_admin { cx.theme().success } else { cx.theme().warning })
-                    .child(if is_admin { "Administrateur" } else { "Utilisateur standard" }),
+                    .text_color(if is_admin {
+                        cx.theme().success
+                    } else {
+                        cx.theme().warning
+                    })
+                    .child(if is_admin {
+                        "Administrateur"
+                    } else {
+                        "Utilisateur standard"
+                    }),
             )
+            .when(errors > 0, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_color(cx.theme().danger)
+                        .child(format!("{errors} erreur(s) de collecte")),
+                )
+            })
             .child(
                 Button::new("pause")
                     .small()
@@ -363,6 +395,7 @@ impl AppView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dark = !this.dark;
                         theme_mode(this.dark, cx);
+                        this.save_settings();
                         cx.notify();
                     })),
             )
@@ -376,67 +409,53 @@ impl AppView {
             .filter(|p| p.listen_count + p.conn_count > 0)
             .count();
 
-        let mut rows = div().flex().flex_col();
-        if visible.is_empty() {
-            rows = rows.child(
-                div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Aucun résultat. Modifiez la recherche ou désactivez le filtre réseau."),
-            );
-        }
-        for p in visible {
-            let selected = self.selected == Some(p.pid);
-            let pid = p.pid;
-            let mut row = div()
-                .id(("proc", pid))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select(pid);
-                    cx.notify();
-                }));
-            if selected {
-                row = row.bg(cx.theme().secondary);
-            }
-            row = row.child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(shorten(&p.name, 40)),
-            );
-            row = row.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "PID {} · {} · {:.1}% CPU",
-                        p.pid,
-                        fmt_mem(p.memory),
-                        p.cpu
-                    )),
-            );
-            if p.listen_count > 0 || p.conn_count > 0 || p.access_denied {
-                let mut chips = div().flex().flex_row().gap_1().flex_wrap();
-                if p.listen_count > 0 {
-                    chips = chips.child(pill(format!("{} écoute", p.listen_count), cx));
+        let list = div()
+            .id("proc-list-focus")
+            .flex_1()
+            .min_h_0()
+            .focusable()
+            .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                let visible = this.visible_processes();
+                if visible.is_empty() {
+                    return;
                 }
-                if p.conn_count > 0 {
-                    chips = chips.child(pill(format!("{} conn.", p.conn_count), cx));
-                }
-                if p.access_denied {
-                    chips = chips.child(pill("Accès refusé".to_string(), cx));
-                }
-                row = row.child(chips);
-            }
-            rows = rows.child(row);
-        }
+                let current = this
+                    .selected
+                    .and_then(|pid| visible.iter().position(|p| p.pid == pid));
+                let next = match event.keystroke.key.as_str() {
+                    "down" => current.map_or(0, |i| (i + 1).min(visible.len() - 1)),
+                    "up" => current.map_or(0, |i| i.saturating_sub(1)),
+                    _ => return,
+                };
+                this.select(visible[next].pid);
+                cx.notify();
+            }))
+            .child(
+                uniform_list(
+                    "proc-list",
+                    visible_count,
+                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                        let visible = this.visible_processes();
+                        range
+                            .filter_map(|i| visible.get(i))
+                            .map(|p| this.proc_row(p, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full(),
+            );
+        let list = if visible.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Aucun résultat. Modifiez la recherche ou désactivez le filtre réseau.")
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        };
 
         let mut sort_row = div().flex().flex_row().gap_1().flex_wrap().items_center();
         for key in [
@@ -453,6 +472,7 @@ impl AppView {
                     .label(key.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sort = key;
+                        this.save_settings();
                         cx.notify();
                     })),
             );
@@ -481,14 +501,25 @@ impl AppView {
                             .flex_row()
                             .gap_2()
                             .items_center()
-                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("Processus"))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
-                                "{visible_count} affichés"
-                            )))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Processus"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{visible_count} affichés")),
+                            )
                             .when(net_count > 0, |this| {
-                                this.child(div().text_xs().text_color(cx.theme().success).child(format!(
-                                    "{net_count} avec réseau"
-                                )))
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().success)
+                                        .child(format!("{net_count} avec réseau")),
+                                )
                             }),
                     )
                     .child(
@@ -502,7 +533,12 @@ impl AppView {
                             .flex_row()
                             .gap_2()
                             .items_center()
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Trier"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Trier"),
+                            )
                             .child(sort_row),
                     )
                     .child(
@@ -512,11 +548,66 @@ impl AppView {
                             .checked(self.only_network)
                             .on_change(cx.listener(|this, next, _, cx| {
                                 this.only_network = *next;
+                                this.save_settings();
                                 cx.notify();
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(rows))
+            .child(list)
+    }
+
+    fn proc_row(&self, p: &ProcInfo, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.selected == Some(p.pid);
+        let pid = p.pid;
+        let mut row = div()
+            .id(("proc", pid))
+            .h_24()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select(pid);
+                cx.notify();
+            }));
+        if selected {
+            row = row.bg(cx.theme().secondary);
+        }
+        row = row.child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(shorten(&p.name, 40)),
+        );
+        row = row.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!(
+                    "PID {} · {} · {:.1}% CPU",
+                    p.pid,
+                    fmt_mem(p.memory),
+                    p.cpu
+                )),
+        );
+        if p.listen_count > 0 || p.conn_count > 0 || p.access_denied {
+            let mut chips = div().flex().flex_row().gap_1().flex_wrap();
+            if p.listen_count > 0 {
+                chips = chips.child(pill(format!("{} écoute", p.listen_count), cx));
+            }
+            if p.conn_count > 0 {
+                chips = chips.child(pill(format!("{} conn.", p.conn_count), cx));
+            }
+            if p.access_denied {
+                chips = chips.child(pill("Accès refusé".to_string(), cx));
+            }
+            row = row.child(chips);
+        }
+        row
     }
 
     fn render_detail(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -529,7 +620,9 @@ impl AppView {
                 .justify_center()
                 .p_4()
                 .text_color(cx.theme().muted_foreground)
-                .child("Sélectionnez un processus pour voir son identité, ses services et son réseau.")
+                .child(
+                    "Sélectionnez un processus pour voir son identité, ses services et son réseau.",
+                )
                 .into_any_element();
         };
         let Some(p) = self
@@ -552,11 +645,7 @@ impl AppView {
         let listens: Vec<&SocketInfo> = sockets.iter().filter(|s| s.is_listen).collect();
         let conns: Vec<&SocketInfo> = sockets.iter().filter(|s| !s.is_listen).collect();
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .p_5();
+        let mut body = div().flex().flex_col().gap_5().p_5();
 
         // Hero
         let mut hero = div()
@@ -568,7 +657,12 @@ impl AppView {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("PROCESSUS"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("PROCESSUS"),
+            )
             .child(
                 div()
                     .text_xl()
@@ -581,7 +675,12 @@ impl AppView {
             meta = meta.child(pill(format!("Parent {ppid}"), cx));
         }
         meta = meta.child(pill(
-            if p.access_denied { "Accès refusé" } else { "Accès OK" }.to_string(),
+            if p.access_denied {
+                "Accès refusé"
+            } else {
+                "Accès OK"
+            }
+            .to_string(),
             cx,
         ));
         hero = hero.child(meta);
@@ -616,8 +715,18 @@ impl AppView {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(value)),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(value),
+                    ),
             );
         }
         body = body.child(kpis);
@@ -634,40 +743,40 @@ impl AppView {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
-            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("Actions"));
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Actions"),
+            );
         let kill_pid = p.pid;
         let kill_name = p.name.clone();
-        actions = actions.child(
-            Button::new("kill")
-                .danger()
-                .label("Terminer")
-                .on_click(cx.listener(move |_this, _, window, cx| {
-                    let pid = kill_pid;
-                    let name = kill_name.clone();
-                    window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert
-                            .title(format!("Terminer « {name} » ?"))
-                            .description("Cette action est irréversible.")
-                            .confirm()
-                            .ok_text("Terminer")
-                            .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
-                            .on_ok(move |_, window, cx| {
-                                match collect::terminate_process(pid) {
-                                    Ok(()) => {
-                                        window.push_notification(
-                                            format!("Processus {pid} terminé."),
-                                            cx,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        window.push_notification(format!("Échec : {e}"), cx);
-                                    }
+        actions = actions.child(Button::new("kill").danger().label("Terminer").on_click(
+            cx.listener(move |_this, _, window, cx| {
+                let pid = kill_pid;
+                let name = kill_name.clone();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    alert
+                        .title(format!("Terminer « {name} » ?"))
+                        .description("Cette action est irréversible.")
+                        .confirm()
+                        .ok_text("Terminer")
+                        .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                        .on_ok(move |_, window, cx| {
+                            match collect::terminate_process(pid) {
+                                Ok(()) => {
+                                    window
+                                        .push_notification(format!("Processus {pid} terminé."), cx);
                                 }
-                                true
-                            })
-                    });
-                })),
-        );
+                                Err(e) => {
+                                    window.push_notification(format!("Échec : {e}"), cx);
+                                }
+                            }
+                            true
+                        })
+                });
+            }),
+        ));
         actions = actions.child(
             Button::new("copy-report")
                 .label("Copier le rapport")
@@ -707,24 +816,26 @@ impl AppView {
             .columns(2)
             .bordered(false)
             .child(DescriptionItem::new("PID").value(p.pid.to_string()))
-            .child(DescriptionItem::new("Parent").value(
-                p.ppid
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "Inconnu".into()),
-            ))
-            .child(DescriptionItem::new("Chemin").value(
-                p.exe
-                    .as_ref()
-                    .map(|e| e.display().to_string())
-                    .unwrap_or_else(|| "Inaccessible".into()),
-            ))
-            .child(DescriptionItem::new("Commande").value(
-                if p.cmd.is_empty() {
-                    "Inaccessible".into()
-                } else {
-                    p.cmd.join(" ")
-                },
-            ))
+            .child(
+                DescriptionItem::new("Parent").value(
+                    p.ppid
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "Inconnu".into()),
+                ),
+            )
+            .child(
+                DescriptionItem::new("Chemin").value(
+                    p.exe
+                        .as_ref()
+                        .map(|e| e.display().to_string())
+                        .unwrap_or_else(|| "Inaccessible".into()),
+                ),
+            )
+            .child(DescriptionItem::new("Commande").value(if p.cmd.is_empty() {
+                "Inaccessible".into()
+            } else {
+                p.cmd.join(" ")
+            }))
             .child(DescriptionItem::new("CPU").value(format!("{:.1}%", p.cpu)))
             .child(DescriptionItem::new("Mémoire").value(fmt_mem(p.memory)));
         match &version {
@@ -754,12 +865,32 @@ impl AppView {
         let mut rows: Vec<(&str, String)> = vec![
             ("Working set", fmt_mem(p.memory)),
             ("Mémoire virtuelle", fmt_mem(p.virtual_memory)),
-            ("Temps CPU", crate::model::fmt_duration(p.accumulated_cpu_time)),
-            ("Durée d'exécution", crate::model::fmt_duration(p.run_time)),
-            ("Démarrage", crate::model::fmt_unix(p.start_time)),
+            (
+                "Temps CPU",
+                crate::model::fmt_duration(p.accumulated_cpu_time),
+            ),
+            (
+                "Durée d'exécution",
+                if p.start_time == 0 {
+                    "Inconnue".to_string()
+                } else {
+                    crate::model::fmt_duration(p.run_time)
+                },
+            ),
+            (
+                "Démarrage",
+                if p.start_time == 0 {
+                    "Inconnue".to_string()
+                } else {
+                    crate::model::fmt_unix(p.start_time)
+                },
+            ),
             ("Disque lu", fmt_mem(p.disk_read)),
             ("Disque écrit", fmt_mem(p.disk_written)),
-            ("Utilisateur", p.user_id.clone().unwrap_or_else(|| "Inconnu".into())),
+            (
+                "Utilisateur",
+                p.user_id.clone().unwrap_or_else(|| "Inconnu".into()),
+            ),
             (
                 "Session",
                 p.session_id
@@ -769,6 +900,7 @@ impl AppView {
         ];
         if let Some(d) = &detail {
             if let Some(m) = &d.memory {
+                rows.push(("Working set", fmt_mem(m.working_set as u64)));
                 rows.push(("Working set (pic)", fmt_mem(m.peak_working_set as u64)));
                 rows.push(("Pagefile", fmt_mem(m.pagefile_usage as u64)));
                 rows.push(("Pagefile (pic)", fmt_mem(m.peak_pagefile_usage as u64)));
@@ -794,7 +926,10 @@ impl AppView {
         let mut memory_section = section("Mémoire et ressources", cx).child(memory);
         if let Some(err) = detail.as_ref().and_then(|d| d.error.as_ref()) {
             memory_section = memory_section.child(
-                div().text_xs().text_color(cx.theme().warning).child(err.clone()),
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(err.clone()),
             );
         }
         body = body.child(memory_section);
@@ -813,9 +948,10 @@ impl AppView {
         .child(Input::new(&self.module_search).cleanable(true));
         let Some(d) = &detail else {
             modules_section = modules_section.child(
-                div().text_sm().text_color(cx.theme().muted_foreground).child(
-                    "Lecture des modules en cours…",
-                ),
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Lecture des modules en cours…"),
             );
             body = body.child(modules_section);
             // Continue to services/network below.
@@ -823,9 +959,10 @@ impl AppView {
         };
         if d.modules.is_empty() {
             modules_section = modules_section.child(
-                div().text_sm().text_color(cx.theme().muted_foreground).child(
-                    "Aucun module détecté.",
-                ),
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Aucun module détecté."),
             );
             body = body.child(modules_section);
             return self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns);
@@ -843,11 +980,9 @@ impl AppView {
         modules_section = modules_section.child(chips);
         let q = self.module_query.trim().to_lowercase();
         let mut module_rows = div().flex().flex_col().gap_2();
-        for m in d
-            .modules
-            .iter()
-            .filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q) || m.path.to_lowercase().contains(&q))
-        {
+        for m in d.modules.iter().filter(|m| {
+            q.is_empty() || m.name.to_lowercase().contains(&q) || m.path.to_lowercase().contains(&q)
+        }) {
             module_rows = module_rows.child(
                 div()
                     .flex()
@@ -857,17 +992,28 @@ impl AppView {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(shorten(&m.name, 60)))
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
-                        "0x{:X} · {}",
-                        m.base,
-                        fmt_mem(m.size as u64)
-                    )))
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(shorten(&m.path, 90))),
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(shorten(&m.name, 60)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("0x{:X} · {}", m.base, fmt_mem(m.size as u64))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(shorten(&m.path, 90)),
+                    ),
             );
         }
-        modules_section = modules_section
-            .child(div().h_96().overflow_y_scrollbar().child(module_rows));
+        modules_section =
+            modules_section.child(div().h_96().overflow_y_scrollbar().child(module_rows));
         body = body.child(modules_section);
 
         // Environnement
@@ -875,18 +1021,24 @@ impl AppView {
             let mut env_rows = div().flex().flex_col().gap_1();
             for line in &p.environ {
                 env_rows = env_rows.child(
-                    div().text_xs().child(line.chars().take(120).collect::<String>()),
+                    div()
+                        .text_xs()
+                        .child(line.chars().take(120).collect::<String>()),
                 );
             }
             body = body.child(
-                section(format!("Variables d'environnement · {}", p.environ.len()), cx)
-                    .child(div().h_56().overflow_y_scrollbar().child(env_rows)),
+                section(
+                    format!("Variables d'environnement · {}", p.environ.len()),
+                    cx,
+                )
+                .child(div().h_56().overflow_y_scrollbar().child(env_rows)),
             );
         }
 
         self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_detail(
         &mut self,
         mut body: gpui_kit::Div,
@@ -904,9 +1056,10 @@ impl AppView {
         );
         if services.is_empty() {
             services_section = services_section.child(
-                div().text_sm().text_color(cx.theme().muted_foreground).child(
-                    "Aucun service Windows associé à ce PID.",
-                ),
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Aucun service Windows associé à ce PID."),
             );
         }
         for s in services {
@@ -917,21 +1070,25 @@ impl AppView {
                 .gap_2()
                 .items_center()
                 .flex_wrap()
+                .child(div().size_2().rounded_full().bg(if running {
+                    cx.theme().success
+                } else {
+                    cx.theme().muted
+                }))
                 .child(
                     div()
-                        .size_2()
-                        .rounded_full()
-                        .bg(if running { cx.theme().success } else { cx.theme().muted }),
-                )
-                .child(
-                    div().text_sm().font_weight(FontWeight::SEMIBOLD).child(shorten(
-                        &format!("{} · {}", s.display_name, s.name),
-                        70,
-                    )),
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(shorten(&format!("{} · {}", s.display_name, s.name), 70)),
                 )
                 .child(pill(s.state.clone(), cx));
             if let Some(d) = &s.description {
-                row = row.child(div().text_xs().text_color(cx.theme().muted_foreground).child(d.clone()));
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(d.clone()),
+                );
             }
             services_section = services_section.child(row);
         }
@@ -941,13 +1098,19 @@ impl AppView {
         let mut network = section(format!("Réseau · {}", sockets.len()), cx);
         if sockets.is_empty() {
             network = network.child(
-                div().text_sm().text_color(cx.theme().muted_foreground).child(
-                    "Aucune activité réseau détectée.",
-                ),
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Aucune activité réseau détectée."),
             );
         } else {
             if !listens.is_empty() {
-                network = network.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Ports en écoute"));
+                network = network.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Ports en écoute"),
+                );
                 for s in listens {
                     let mut card = div()
                         .flex()
@@ -964,28 +1127,46 @@ impl AppView {
                                 .gap_2()
                                 .items_center()
                                 .flex_wrap()
-                                .child(pill(format!("{} / {}", s.local_port, s.proto.to_uppercase()), cx))
+                                .child(pill(
+                                    format!("{} / {}", s.local_port, s.proto.to_uppercase()),
+                                    cx,
+                                ))
                                 .child(div().text_sm().child(s.local_ip.clone()))
                                 .child(pill(
-                                    if s.proto == "udp" { "UDP lié" } else { "Écoute" }.to_string(),
+                                    if s.proto == "udp" {
+                                        "UDP lié"
+                                    } else {
+                                        "Écoute"
+                                    }
+                                    .to_string(),
                                     cx,
                                 )),
                         );
                     if let Some(info) = ports::lookup(s.local_port, s.proto) {
-                        card = card.child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
-                            "{} — {}",
-                            info.name, info.role
-                        )));
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{} — {}", info.name, info.role)),
+                        );
                     } else {
-                        card = card.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                            "Port non répertorié.",
-                        ));
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Port non répertorié."),
+                        );
                     }
                     network = network.child(card);
                 }
             }
             if !conns.is_empty() {
-                network = network.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connexions actives"));
+                network = network.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Connexions actives"),
+                );
                 for s in conns {
                     let card = div()
                         .flex()
@@ -1009,12 +1190,18 @@ impl AppView {
                                     s.remote_port.unwrap_or(0)
                                 )))
                                 .when_some(s.state, |this, state| {
-                                    this.child(pill(crate::model::state_fr(Some(state)).to_string(), cx))
+                                    this.child(pill(
+                                        crate::model::state_fr(Some(state)).to_string(),
+                                        cx,
+                                    ))
                                 }),
                         )
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                            report::describe_conn(s, &self.dns_cache),
-                        ));
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(report::describe_conn(s, &self.dns_cache)),
+                        );
                     network = network.child(card);
                 }
             }
@@ -1065,7 +1252,11 @@ fn theme_mode(dark: bool, cx: &mut Context<AppView>) {
     use gpui_kit::component::{Theme, ThemeMode};
     let app: &mut gpui_kit::App = cx;
     Theme::change(
-        if dark { ThemeMode::Dark } else { ThemeMode::Light },
+        if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        },
         None,
         app,
     );
@@ -1090,5 +1281,113 @@ impl Render for AppView {
                     .child(self.render_list(cx))
                     .child(self.render_detail(cx)),
             )
+    }
+}
+
+fn filter_sort(
+    processes: &[ProcInfo],
+    query: &str,
+    only_network: bool,
+    sort: SortKey,
+) -> Vec<ProcInfo> {
+    let q = query.trim().to_lowercase();
+    let mut v: Vec<ProcInfo> = processes
+        .iter()
+        .filter(|p| {
+            if only_network && p.listen_count + p.conn_count == 0 {
+                return false;
+            }
+            q.is_empty()
+                || p.name.to_lowercase().contains(&q)
+                || p.pid.to_string().contains(&q)
+                || p.exe
+                    .as_ref()
+                    .map(|e| e.to_string_lossy().to_lowercase().contains(&q))
+                    .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    match sort {
+        SortKey::Name => v.sort_by_cached_key(|p| p.name.to_lowercase()),
+        SortKey::Pid => v.sort_by_key(|p| p.pid),
+        SortKey::Cpu => v.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        SortKey::Memory => v.sort_by_key(|p| std::cmp::Reverse(p.memory)),
+        SortKey::Listen => v.sort_by_key(|p| std::cmp::Reverse(p.listen_count)),
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn proc(pid: u32, name: &str, cpu: f32, memory: u64, listen: usize, conn: usize) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid: None,
+            name: name.into(),
+            exe: Some(PathBuf::from(format!(r"C:\\{name}"))),
+            cmd: vec![],
+            cpu,
+            memory,
+            virtual_memory: 0,
+            accumulated_cpu_time: 0,
+            run_time: 0,
+            start_time: 0,
+            disk_read: 0,
+            disk_written: 0,
+            user_id: None,
+            session_id: None,
+            environ: vec![],
+            access_denied: false,
+            listen_count: listen,
+            conn_count: conn,
+        }
+    }
+
+    fn sample() -> Vec<ProcInfo> {
+        vec![
+            proc(10, "b.exe", 5.0, 100, 0, 0),
+            proc(2, "A.exe", 50.0, 200, 3, 1),
+            proc(30, "c.exe", 1.0, 300, 0, 2),
+        ]
+    }
+
+    #[test]
+    fn query_matches_name_pid_and_path() {
+        assert_eq!(filter_sort(&sample(), "a", false, SortKey::Name).len(), 1);
+        assert_eq!(filter_sort(&sample(), "30", false, SortKey::Name).len(), 1);
+        assert_eq!(
+            filter_sort(&sample(), "c:\\", false, SortKey::Name).len(),
+            3
+        );
+        assert!(filter_sort(&sample(), "zzz", false, SortKey::Name).is_empty());
+    }
+
+    #[test]
+    fn only_network_drops_silent_processes() {
+        let v = filter_sort(&sample(), "", true, SortKey::Name);
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|p| p.listen_count + p.conn_count > 0));
+    }
+
+    #[test]
+    fn sorts() {
+        let pids = |sort: SortKey| -> Vec<u32> {
+            filter_sort(&sample(), "", false, sort)
+                .iter()
+                .map(|p| p.pid)
+                .collect()
+        };
+        assert_eq!(pids(SortKey::Name), vec![2, 10, 30]);
+        assert_eq!(pids(SortKey::Pid), vec![2, 10, 30]);
+        assert_eq!(pids(SortKey::Cpu), vec![2, 10, 30]);
+        assert_eq!(pids(SortKey::Memory), vec![30, 2, 10]);
+        assert_eq!(pids(SortKey::Listen), vec![2, 10, 30]);
     }
 }

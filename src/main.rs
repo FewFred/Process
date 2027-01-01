@@ -5,6 +5,7 @@ mod dns;
 mod model;
 mod ports;
 mod report;
+mod settings;
 mod theme;
 
 #[cfg(windows)]

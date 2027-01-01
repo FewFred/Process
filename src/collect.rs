@@ -128,7 +128,6 @@ fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
         let buf = fetch_table(|p, size| unsafe {
             GetExtendedTcpTable(p, size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
         });
-        if buf.is_empty() && !errors.is_empty() {}
         for r in rows_from_buf::<MIB_TCPROW_OWNER_PID>(&buf) {
             let listen = r.dwState == 2;
             out.push(SocketInfo {
@@ -319,7 +318,6 @@ fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32,
                 display_name: display,
                 description,
                 state: state_fr(e.ServiceStatusProcess.dwCurrentState.0),
-                pid,
             });
         }
         match r {
@@ -427,7 +425,7 @@ pub fn file_version(path: &Path) -> FileVersion {
             {
                 let words =
                     unsafe { std::slice::from_raw_parts(ptr as *const u16, (len / 2) as usize) };
-                for pair in words.chunks_exact(2) {
+                for pair in words.as_chunks::<2>().0 {
                     prefixes.push(format!(
                         "\\StringFileInfo\\{:04x}{:04x}\\",
                         pair[0], pair[1]
@@ -558,9 +556,6 @@ pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
                 })
                 .collect();
             processes.sort_by_key(|p| p.pid);
-            if errors.is_empty() && !sockets.is_empty() {
-                // keep placeholder for future table errors
-            }
             let snap = Snapshot {
                 taken_at: SystemTime::now(),
                 processes,

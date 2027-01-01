@@ -128,3 +128,86 @@ pub fn build_report(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::path::PathBuf;
+
+    fn proc(pid: u32, name: &str) -> ProcInfo {
+        ProcInfo {
+            pid,
+            ppid: Some(1),
+            name: name.into(),
+            exe: Some(PathBuf::from(r"C:\test.exe")),
+            cmd: vec!["test.exe".into()],
+            cpu: 1.0,
+            memory: 1024,
+            virtual_memory: 2048,
+            accumulated_cpu_time: 10,
+            run_time: 20,
+            start_time: 0,
+            disk_read: 0,
+            disk_written: 0,
+            user_id: None,
+            session_id: None,
+            environ: vec![],
+            access_denied: false,
+            listen_count: 0,
+            conn_count: 0,
+        }
+    }
+
+    fn socket(
+        proto: &'static str,
+        local_port: u16,
+        remote_ip: Option<&str>,
+        remote_port: Option<u16>,
+        is_listen: bool,
+    ) -> SocketInfo {
+        SocketInfo {
+            pid: 1,
+            proto,
+            local_ip: "0.0.0.0".into(),
+            local_port,
+            remote_ip: remote_ip.map(String::from),
+            remote_port,
+            state: Some("established"),
+            is_listen,
+        }
+    }
+
+    #[test]
+    fn listen_known_and_unknown() {
+        let known = describe_listen(&socket("tcp", 443, None, None, true));
+        assert!(known.contains("HTTPS"), "{known}");
+        let unknown = describe_listen(&socket("tcp", 65000, None, None, true));
+        assert!(unknown.contains("port non répertorié"), "{unknown}");
+    }
+
+    #[test]
+    fn conn_shows_hostname_when_resolved() {
+        let mut dns = HashMap::new();
+        dns.insert(
+            "8.8.8.8".parse::<IpAddr>().unwrap(),
+            Some("dns.google".into()),
+        );
+        let s = socket("tcp", 50000, Some("8.8.8.8"), Some(53), false);
+        let text = describe_conn(&s, &dns);
+        assert!(text.contains("8.8.8.8:53 (dns.google)"), "{text}");
+        let empty: HashMap<IpAddr, Option<String>> = HashMap::new();
+        assert!(!describe_conn(&s, &empty).contains("dns.google"));
+    }
+
+    #[test]
+    fn report_contains_identity_and_no_network() {
+        let report = build_report(&proc(42, "test.exe"), None, &[], &[], &HashMap::new());
+        assert!(report.contains("Processus : test.exe (PID 42)"), "{report}");
+        assert!(
+            report.contains("Aucune activité réseau détectée."),
+            "{report}"
+        );
+    }
+}

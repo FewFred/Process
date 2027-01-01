@@ -44,7 +44,6 @@ pub struct ServiceInfo {
     pub display_name: String,
     pub description: Option<String>,
     pub state: String, // French
-    pub pid: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -150,5 +149,38 @@ pub fn fmt_mem(bytes: u64) -> String {
         format!("{} Ko", bytes / KB)
     } else {
         format!("{bytes} o")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mem_scales() {
+        assert_eq!(fmt_mem(0), "0 o");
+        assert_eq!(fmt_mem(1024), "1 Ko");
+        assert_eq!(fmt_mem(1024 * 1024), "1.0 Mo");
+        assert_eq!(fmt_mem(1024 * 1024 * 1024), "1.0 Go");
+    }
+
+    #[test]
+    fn duration_formats() {
+        assert_eq!(fmt_duration(0), "0 min 00 s");
+        assert_eq!(fmt_duration(65), "1 min 05 s");
+        assert_eq!(fmt_duration(3661), "1 h 01 min 01 s");
+    }
+
+    #[test]
+    fn unix_epoch() {
+        assert_eq!(fmt_unix(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(fmt_unix(1_700_000_000), "2023-11-14 22:13:20 UTC");
+    }
+
+    #[test]
+    fn state_mapping() {
+        assert_eq!(state_fr(Some("listen")), "Écoute");
+        assert_eq!(state_fr(Some("established")), "Établie");
+        assert_eq!(state_fr(None), "Inconnue");
     }
 }

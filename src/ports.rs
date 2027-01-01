@@ -434,6 +434,7 @@ pub fn lookup(port: u16, proto: &str) -> Option<PortInfo> {
         .or_else(|| BY_PORT.get(&port).copied())
 }
 
+#[allow(dead_code)]
 pub fn count() -> usize {
     ENTRIES.len()
 }

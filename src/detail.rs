@@ -17,8 +17,10 @@ fn collect_modules(pid: u32) -> Vec<ModuleInfo> {
         let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(flags, pid) }) else {
             continue;
         };
-        let mut entry = MODULEENTRY32W::default();
-        entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+        let mut entry = MODULEENTRY32W {
+            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
         let mut ok = unsafe { Module32FirstW(snap, &mut entry) }.is_ok();
         while ok {
             out.push(ModuleInfo {
@@ -52,8 +54,10 @@ fn thread_count(pid: u32) -> Option<u32> {
         TH32CS_SNAPPROCESS,
     };
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
-    let mut entry = PROCESSENTRY32W::default();
-    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
     let mut found = None;
     while ok {
@@ -87,9 +91,11 @@ fn priority_name(class: u32) -> String {
 }
 
 pub fn collect_detail(pid: u32) -> ProcessDetail {
-    let mut detail = ProcessDetail::default();
-    detail.modules = collect_modules(pid);
-    detail.thread_count = thread_count(pid);
+    let mut detail = ProcessDetail {
+        modules: collect_modules(pid),
+        thread_count: thread_count(pid),
+        ..Default::default()
+    };
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::CloseHandle;
@@ -105,8 +111,10 @@ pub fn collect_detail(pid: u32) -> ProcessDetail {
                 .or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) });
         match handle {
             Ok(h) => {
-                let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
-                counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                    ..Default::default()
+                };
                 if unsafe {
                     GetProcessMemoryInfo(
                         h,
