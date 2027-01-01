@@ -233,6 +233,7 @@ pub struct AppView {
     last_pid: Option<u32>,
     restored: bool,
     list_mode: ListMode,
+    list_scroll: gpui_kit::UniformListScrollHandle,
     list_focus: gpui_kit::FocusHandle,
     last_taken: Option<SystemTime>,
     interval_ms: u32,
@@ -414,6 +415,7 @@ impl AppView {
             last_pid: settings.last_pid,
             restored: false,
             list_mode: ListMode::Processes,
+            list_scroll: gpui_kit::UniformListScrollHandle::new(),
             list_focus: cx.focus_handle(),
             last_taken: None,
             interval_ms,
@@ -430,6 +432,8 @@ impl AppView {
             crate::settings::save_window_size(
                 b.size.width.to_i32().max(0) as u32,
                 b.size.height.to_i32().max(0) as u32,
+                b.origin.x.to_i32(),
+                b.origin.y.to_i32(),
             );
             true
         });
@@ -859,6 +863,8 @@ impl AppView {
                     _ => return,
                 };
                 this.select(visible[next].pid);
+                this.list_scroll
+                    .scroll_to_item(next, gpui_kit::ScrollStrategy::Nearest);
                 cx.notify();
             }))
             .child(
@@ -873,6 +879,7 @@ impl AppView {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.list_scroll)
                 .size_full(),
             );
         let list = if self.list_mode == ListMode::Services {
@@ -1189,6 +1196,7 @@ impl AppView {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.list_scroll)
                 .size_full(),
             )
             .into_any_element()
@@ -2022,7 +2030,7 @@ impl AppView {
         // Environnement
         if self.detail_view == DetailView::All && !p.environ.is_empty() {
             let mut env_rows = div().flex().flex_col().gap_1();
-            for line in &p.environ {
+            for line in p.environ.iter() {
                 env_rows = env_rows.child(
                     div()
                         .text_xs()
@@ -2590,7 +2598,7 @@ mod tests {
             ppid: None,
             name: name.into(),
             exe: Some(PathBuf::from(format!(r"C:\\{name}"))),
-            cmd: vec![],
+            cmd: std::sync::Arc::new(vec![]),
             cpu,
             memory,
             virtual_memory: 0,
@@ -2601,7 +2609,7 @@ mod tests {
             disk_written: 0,
             user_id: None,
             session_id: None,
-            environ: vec![],
+            environ: std::sync::Arc::new(vec![]),
             access_denied: false,
             listen_count: listen,
             conn_count: conn,
@@ -2767,7 +2775,7 @@ mod threshold_tests {
             ppid: None,
             name: format!("p{pid}.exe"),
             exe: None,
-            cmd: vec![],
+            cmd: std::sync::Arc::new(vec![]),
             cpu,
             memory: mem,
             virtual_memory: 0,
@@ -2778,7 +2786,7 @@ mod threshold_tests {
             disk_written: 0,
             user_id: None,
             session_id: None,
-            environ: vec![],
+            environ: std::sync::Arc::new(vec![]),
             access_denied: false,
             listen_count: 0,
             conn_count: 0,

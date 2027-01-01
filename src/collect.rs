@@ -661,11 +661,12 @@ pub fn spawn_worker(interval_ms: u32) -> (Worker, Receiver<Snapshot>) {
                         ppid,
                         name: p.name().to_string_lossy().into_owned(),
                         exe,
-                        cmd: p
-                            .cmd()
-                            .iter()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .collect(),
+                        cmd: std::sync::Arc::new(
+                            p.cmd()
+                                .iter()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .collect(),
+                        ),
                         cpu: p.cpu_usage(),
                         memory: p.memory(),
                         virtual_memory: p.virtual_memory(),
@@ -677,11 +678,12 @@ pub fn spawn_worker(interval_ms: u32) -> (Worker, Receiver<Snapshot>) {
                         disk_written: p.disk_usage().total_written_bytes,
                         user_id: p.user_id().map(|u| u.to_string()),
                         session_id: p.session_id().map(|v| v.as_u32()),
-                        environ: p
-                            .environ()
-                            .iter()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .collect(),
+                        environ: std::sync::Arc::new(
+                            p.environ()
+                                .iter()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .collect(),
+                        ),
                         access_denied: denied,
                         listen_count: by_pid_listen.get(&p.pid().as_u32()).copied().unwrap_or(0),
                         conn_count: by_pid_conn.get(&p.pid().as_u32()).copied().unwrap_or(0),

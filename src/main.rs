@@ -26,7 +26,10 @@ fn main() {
             let settings = settings::load();
             let window_bounds = if settings.window_w >= 800 && settings.window_h >= 500 {
                 Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
-                    origin: gpui_kit::Point::new(gpui_kit::px(0.), gpui_kit::px(0.)),
+                    origin: gpui_kit::Point::new(
+                        gpui_kit::px(settings.window_x as f32),
+                        gpui_kit::px(settings.window_y as f32),
+                    ),
                     size: gpui_kit::Size::new(
                         gpui_kit::px(settings.window_w as f32),
                         gpui_kit::px(settings.window_h as f32),

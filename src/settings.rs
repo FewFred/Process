@@ -14,6 +14,8 @@ pub struct Settings {
     pub last_pid: Option<u32>,
     pub window_w: u32,
     pub window_h: u32,
+    pub window_x: i32,
+    pub window_y: i32,
 }
 
 impl Settings {
@@ -26,11 +28,15 @@ impl Settings {
     }
 }
 
+fn dir() -> Option<PathBuf> {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata).join("ProcessInspector"));
+    }
+    std::env::current_exe().ok()?.parent().map(PathBuf::from)
+}
+
 fn path() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()?
-        .parent()
-        .map(|p| p.join("settings.txt"))
+    dir().map(|d| d.join("settings.txt"))
 }
 
 pub fn parse(text: &str) -> Settings {
@@ -59,6 +65,8 @@ pub fn parse(text: &str) -> Settings {
             "last_pid" => settings.last_pid = value.trim().parse().ok(),
             "window_w" => settings.window_w = value.trim().parse().unwrap_or(0),
             "window_h" => settings.window_h = value.trim().parse().unwrap_or(0),
+            "window_x" => settings.window_x = value.trim().parse().unwrap_or(0),
+            "window_y" => settings.window_y = value.trim().parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -95,22 +103,31 @@ pub fn save(
     // Preserve the stored window size (written by save_window_size on close).
     if let Ok(existing) = fs::read_to_string(&p) {
         for line in existing.lines() {
-            if line.starts_with("window_w=") || line.starts_with("window_h=") {
+            if line.starts_with("window_w=")
+                || line.starts_with("window_h=")
+                || line.starts_with("window_x=")
+                || line.starts_with("window_y=")
+            {
                 lines.push_str(line);
                 lines.push('\n');
             }
         }
     }
+    if let Some(d) = dir() {
+        let _ = fs::create_dir_all(&d);
+    }
     let _ = fs::write(p, lines);
 }
 
-/// Patch only the window size, preserving the rest of the file.
-pub fn save_window_size(w: u32, h: u32) {
+/// Patch only the window geometry, preserving the rest of the file.
+pub fn save_window_size(w: u32, h: u32, x: i32, y: i32) {
     let Some(p) = path() else { return };
     let existing = fs::read_to_string(&p).unwrap_or_default();
     let mut out = String::new();
     let mut seen_w = false;
     let mut seen_h = false;
+    let mut seen_x = false;
+    let mut seen_y = false;
     for line in existing.lines() {
         if line.starts_with("window_w=") {
             out.push_str(&format!("window_w={w}\n"));
@@ -118,6 +135,12 @@ pub fn save_window_size(w: u32, h: u32) {
         } else if line.starts_with("window_h=") {
             out.push_str(&format!("window_h={h}\n"));
             seen_h = true;
+        } else if line.starts_with("window_x=") {
+            out.push_str(&format!("window_x={x}\n"));
+            seen_x = true;
+        } else if line.starts_with("window_y=") {
+            out.push_str(&format!("window_y={y}\n"));
+            seen_y = true;
         } else {
             out.push_str(line);
             out.push('\n');
@@ -128,6 +151,15 @@ pub fn save_window_size(w: u32, h: u32) {
     }
     if !seen_h {
         out.push_str(&format!("window_h={h}\n"));
+    }
+    if !seen_x {
+        out.push_str(&format!("window_x={x}\n"));
+    }
+    if !seen_y {
+        out.push_str(&format!("window_y={y}\n"));
+    }
+    if let Some(d) = dir() {
+        let _ = fs::create_dir_all(&d);
     }
     let _ = fs::write(p, out);
 }
@@ -148,6 +180,7 @@ mod tests {
         assert_eq!(s.pinned, vec!["C:\\a\\b.exe", "C:\\c.exe"]);
         assert_eq!(s.last_pid, Some(42));
         assert_eq!((s.window_w, s.window_h), (1280, 800));
+        assert_eq!((s.window_x, s.window_y), (0, 0));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
@@ -8,7 +9,7 @@ pub struct ProcInfo {
     pub ppid: Option<u32>,
     pub name: String,
     pub exe: Option<PathBuf>,
-    pub cmd: Vec<String>,
+    pub cmd: Arc<Vec<String>>,
     pub cpu: f32,
     pub memory: u64,
     pub virtual_memory: u64,
@@ -19,7 +20,7 @@ pub struct ProcInfo {
     pub disk_written: u64,
     pub user_id: Option<String>,
     pub session_id: Option<u32>,
-    pub environ: Vec<String>,
+    pub environ: Arc<Vec<String>>,
     /// true when exe/cmd are missing for a non-System process: likely protected.
     pub access_denied: bool,
     pub listen_count: usize,

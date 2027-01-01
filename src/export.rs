@@ -270,12 +270,22 @@ pub fn snapshot_csv(snap: &crate::model::Snapshot) -> String {
     out
 }
 
+fn output_dir() -> Result<PathBuf, String> {
+    let dir = if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("ProcessInspector")
+    } else {
+        std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .parent()
+            .ok_or("chemin de l'exécutable introuvable")?
+            .to_path_buf()
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 pub fn write_snapshot_csv(snap: &crate::model::Snapshot) -> Result<PathBuf, String> {
-    let dir = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .ok_or("chemin de l'exécutable introuvable")?
-        .to_path_buf();
+    let dir = output_dir()?;
     let file = dir.join("snapshot.csv");
     std::fs::write(&file, snapshot_csv(snap))
         .map_err(|e| format!("écriture {}: {e}", file.display()))?;
@@ -283,11 +293,7 @@ pub fn write_snapshot_csv(snap: &crate::model::Snapshot) -> Result<PathBuf, Stri
 }
 
 pub fn write_export(pid: u32, json: bool, content: &str) -> Result<PathBuf, String> {
-    let dir = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .ok_or("chemin de l'exécutable introuvable")?
-        .to_path_buf();
+    let dir = output_dir()?;
     let file = dir.join(format!(
         "rapport-{pid}.{}",
         if json { "json" } else { "txt" }
@@ -307,7 +313,7 @@ mod tests {
             ppid: Some(1),
             name: "test.exe".into(),
             exe: Some(PathBuf::from(r"C:\test.exe")),
-            cmd: vec!["test.exe".into()],
+            cmd: std::sync::Arc::new(vec!["test.exe".into()]),
             cpu: 1.0,
             memory: 1024,
             virtual_memory: 2048,
@@ -318,7 +324,7 @@ mod tests {
             disk_written: 0,
             user_id: None,
             session_id: None,
-            environ: vec![],
+            environ: std::sync::Arc::new(vec![]),
             access_denied: false,
             listen_count: 0,
             conn_count: 0,
@@ -355,7 +361,7 @@ mod tests {
                 ppid: Some(1),
                 name: "x.exe".into(),
                 exe: Some(std::path::PathBuf::from("C:\\a\\x.exe")),
-                cmd: vec![],
+                cmd: std::sync::Arc::new(vec![]),
                 cpu: 1.5,
                 memory: 10,
                 virtual_memory: 20,
@@ -366,7 +372,7 @@ mod tests {
                 disk_written: 0,
                 user_id: None,
                 session_id: None,
-                environ: vec![],
+                environ: std::sync::Arc::new(vec![]),
                 access_denied: false,
                 listen_count: 1,
                 conn_count: 2,
