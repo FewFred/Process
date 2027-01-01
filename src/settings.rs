@@ -116,7 +116,16 @@ pub fn save(
     if let Some(d) = dir() {
         let _ = fs::create_dir_all(&d);
     }
-    let _ = fs::write(p, lines);
+    write_atomic(&p, &lines);
+}
+
+/// Write via a temp file + rename so a crash mid-write cannot corrupt
+/// the previous settings.
+fn write_atomic(p: &std::path::Path, content: &str) {
+    let tmp = p.with_extension("txt.tmp");
+    if fs::write(&tmp, content).is_ok() {
+        let _ = fs::rename(&tmp, p);
+    }
 }
 
 /// Patch only the window geometry, preserving the rest of the file.
@@ -161,7 +170,7 @@ pub fn save_window_size(w: u32, h: u32, x: i32, y: i32) {
     if let Some(d) = dir() {
         let _ = fs::create_dir_all(&d);
     }
-    let _ = fs::write(p, out);
+    write_atomic(&p, &out);
 }
 
 #[cfg(test)]

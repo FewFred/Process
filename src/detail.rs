@@ -12,6 +12,8 @@ fn collect_modules(pid: u32) -> Vec<ModuleInfo> {
         CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
         TH32CS_SNAPMODULE32,
     };
+    // Merge both snapshots: on 64-bit Windows the first can return only
+    // part of the list (e.g. 32-bit modules), so never stop early.
     let mut out = Vec::new();
     for flags in [TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32] {
         let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(flags, pid) }) else {
@@ -23,19 +25,21 @@ fn collect_modules(pid: u32) -> Vec<ModuleInfo> {
         };
         let mut ok = unsafe { Module32FirstW(snap, &mut entry) }.is_ok();
         while ok {
-            out.push(ModuleInfo {
-                name: wide_to_string(&entry.szModule),
-                path: wide_to_string(&entry.szExePath),
-                base: entry.modBaseAddr as usize,
-                size: entry.modBaseSize,
-            });
+            if !out
+                .iter()
+                .any(|m: &ModuleInfo| m.base == entry.modBaseAddr as usize)
+            {
+                out.push(ModuleInfo {
+                    name: wide_to_string(&entry.szModule),
+                    path: wide_to_string(&entry.szExePath),
+                    base: entry.modBaseAddr as usize,
+                    size: entry.modBaseSize,
+                });
+            }
             entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
             ok = unsafe { Module32NextW(snap, &mut entry) }.is_ok();
         }
         let _ = unsafe { CloseHandle(snap) };
-        if !out.is_empty() {
-            break;
-        }
     }
     out.sort_by_key(|m| std::cmp::Reverse(m.size));
     out
@@ -154,4 +158,27 @@ pub fn collect_detail(pid: u32) -> ProcessDetail {
         detail.error = Some("Aucun module chargé détecté.".to_owned());
     }
     detail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_names_match_winnt() {
+        assert_eq!(priority_name(0x40), "Inactif");
+        assert_eq!(priority_name(0x20), "Normale");
+        assert_eq!(priority_name(0x80), "Élevée");
+        assert_eq!(priority_name(0x100), "Temps réel");
+        assert_eq!(priority_name(0x4000), "Inférieure à normale");
+        assert_eq!(priority_name(0x8000), "Supérieure à normale");
+        assert_eq!(priority_name(0x99), "Inconnue");
+    }
+
+    #[test]
+    fn wide_to_string_stops_at_nul() {
+        let buf: Vec<u16> = "kernel32.dll\0rest".encode_utf16().collect();
+        assert_eq!(wide_to_string(&buf), "kernel32.dll");
+        assert_eq!(wide_to_string(&[]), "");
+    }
 }

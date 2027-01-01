@@ -25,16 +25,20 @@ pub fn is_newer(current: &str, tag: &str) -> bool {
             .map(|p| p.parse::<u32>().ok())
             .collect::<Option<Vec<_>>>()
     };
-    let (Some(a), Some(b)) = (parse(current), parse(tag)) else {
+    let (Some(mut a), Some(mut b)) = (parse(current), parse(tag)) else {
         return false;
     };
+    // Pad to equal length: [1, 0] must not compare older than [1, 0, 0].
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
     b > a
 }
 
 fn json_string_field(body: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let start = body.find(&needle)? + needle.len();
-    let rest = body[start..].trim_start_matches([':', ' ', '\t']);
+    let rest = body[start..].trim_start_matches([':', ' ', '\t', '\n', '\r']);
     let rest = rest.strip_prefix('"')?;
     let end = rest.find('"')?;
     Some(rest[..end].to_owned())
@@ -50,14 +54,30 @@ fn json_value_after(body: &str, from: usize, key: &str) -> Option<usize> {
     Some(body.len() - rest.len())
 }
 
+/// URL de téléchargement de l'asset nommé `name`, en parcourant les
+/// occurrences de `"name"` plutôt que la première mention de la chaîne.
+fn asset_url(body: &str, name: &str) -> Option<String> {
+    let mut search_from = 0;
+    while let Some(pos) = body[search_from..].find("\"name\"") {
+        let at = search_from + pos + "\"name\"".len();
+        let value = body[at..].trim_start_matches([':', ' ', '\t', '\n', '\r']);
+        let value = value.strip_prefix('"')?;
+        let end = value.find('"')?;
+        if &value[..end] == name {
+            let url_pos = json_value_after(body, at, "browser_download_url")?;
+            let end = body[url_pos..].find('"')? + url_pos;
+            return Some(body[url_pos..end].to_owned());
+        }
+        search_from = at + end + 1;
+    }
+    None
+}
+
 pub fn parse_latest(body: &str) -> Option<Latest> {
     let tag = json_string_field(body, "tag_name")?;
-    let asset_pos = body.find(&format!("\"{ASSET}\""))?;
-    let start = json_value_after(body, asset_pos, "browser_download_url")?;
-    let end = body[start..].find('"')? + start;
     Some(Latest {
         tag,
-        url: body[start..end].to_owned(),
+        url: asset_url(body, ASSET)?,
     })
 }
 
@@ -65,9 +85,9 @@ pub fn parse_latest(body: &str) -> Option<Latest> {
 fn http_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::{
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_STATUS_CODE,
     };
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -121,6 +141,29 @@ fn http_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
             let _ = WinHttpCloseHandle(session);
             return Err("WinHttpReceiveResponse a échoué".to_owned());
         }
+        // Refuse error pages: require HTTP 200 before reading the body.
+        let mut status = vec![0u16; 16];
+        let mut len = status.len() as u32;
+        let mut index = 0u32;
+        let status_ok = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE,
+            windows::core::PCWSTR::null(),
+            Some(status.as_mut_ptr() as *mut _),
+            &mut len,
+            &mut index,
+        );
+        let code: u32 = status
+            .iter()
+            .take_while(|&&c| (0x30..=0x39).contains(&c))
+            .fold(0u32, |acc, &c| acc * 10 + (c as u32 - 0x30));
+        if status_ok.is_err() || code != 200 {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("HTTP {code}"));
+        }
+        const MAX_BODY: usize = 100 * 1024 * 1024;
         let mut body = Vec::new();
         loop {
             let mut buf = [0u8; 8192];
@@ -131,6 +174,12 @@ fn http_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
             }
             if read == 0 {
                 break;
+            }
+            if body.len() + read as usize > MAX_BODY {
+                let _ = WinHttpCloseHandle(req);
+                let _ = WinHttpCloseHandle(conn);
+                let _ = WinHttpCloseHandle(session);
+                return Err("réponse trop volumineuse".to_owned());
             }
             body.extend_from_slice(&buf[..read as usize]);
         }
@@ -168,10 +217,23 @@ pub fn check_latest() -> UpdateResult {
     }
 }
 
-/// Télécharge l'asset d'une release.
+/// Télécharge l'asset d'une release et vérifie son SHA-256 contre le
+/// fichier `.sha256` publié à côté de l'asset.
 pub fn download(url: &str) -> Result<Vec<u8>, String> {
     let (host, path) = split_url(url).ok_or("URL invalide")?;
-    http_get(&host, &path)
+    let data = http_get(&host, &path)?;
+    let expected = http_get(&host, &format!("{path}.sha256"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| t.split_whitespace().next().map(str::to_owned));
+    let Some(expected) = expected else {
+        return Err("fichier .sha256 introuvable, installation annulée".to_owned());
+    };
+    let actual = crate::sha256::hex(&data);
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err("SHA-256 de l'asset ne correspond pas, installation annulée".to_owned());
+    }
+    Ok(data)
 }
 
 /// Écrit le nouvel exe + un script qui attend la sortie du processus,
@@ -181,13 +243,15 @@ pub fn install(data: Vec<u8>) -> Result<(), String> {
     let tmp = std::env::temp_dir().join("process-inspector-new.exe");
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
     let script = std::env::temp_dir().join("process-inspector-update.ps1");
+    // Single-quoted PowerShell literals: escape apostrophes by doubling them.
+    let ps = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
     let content = format!(
         "$exe = '{}'\n$new = '{}'\nwhile (Get-Process -Name 'process-inspector' -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}\nCopy-Item -Force $new $exe\nRemove-Item $new -ErrorAction SilentlyContinue\nRemove-Item $PSCommandPath -ErrorAction SilentlyContinue\nStart-Process $exe\n",
-        exe.display(),
-        tmp.display()
+        ps(&exe),
+        ps(&tmp)
     );
     std::fs::write(&script, content).map_err(|e| e.to_string())?;
-    let _ = std::process::Command::new("powershell")
+    std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -213,6 +277,30 @@ mod tests {
         assert!(!is_newer("0.6.0", "v0.5.1"));
         assert!(!is_newer("0.5.1", "v0.5.1"));
         assert!(!is_newer("0.5.1", "nonsense"));
+        // Une longueur inégale ne doit pas fausser la comparaison.
+        assert!(!is_newer("1.0", "v1.0.0"));
+        assert!(is_newer("1.0", "v1.0.1"));
+        assert!(!is_newer("1.0.1", "v1.0"));
+    }
+
+    #[test]
+    fn parses_pretty_printed_release_json() {
+        let body = r#"{
+  "tag_name": "v0.7.0",
+  "assets": [
+    {
+      "name": "other",
+      "browser_download_url": "https://x/y"
+    },
+    {
+      "name": "process-inspector.exe",
+      "browser_download_url": "https://github.com/FewFred/Process/releases/download/v0.7.0/process-inspector.exe"
+    }
+  ]
+}"#;
+        let l = parse_latest(body).unwrap();
+        assert_eq!(l.tag, "v0.7.0");
+        assert!(l.url.ends_with("process-inspector.exe"));
     }
 
     #[test]

@@ -431,7 +431,7 @@ pub fn lookup(port: u16, proto: &str) -> Option<PortInfo> {
     BY_PROTO
         .get(&(port, proto))
         .copied()
-        .or_else(|| BY_PORT.get(&port).copied())
+        .or_else(|| BY_PORT.get(&port).copied().filter(|e| e.proto == "both"))
 }
 
 #[allow(dead_code)]
@@ -448,5 +448,8 @@ mod tests {
         assert_eq!(lookup(443, "tcp").unwrap().name, "HTTPS");
         assert_eq!(lookup(53, "udp").unwrap().name, "DNS");
         assert!(lookup(65000, "tcp").is_none());
+        // Un port TCP-only ne doit pas être renvoyé pour UDP.
+        assert!(lookup(20, "udp").is_none());
+        assert_eq!(lookup(53, "tcp").unwrap().name, "DNS");
     }
 }

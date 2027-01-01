@@ -268,6 +268,9 @@ fn query_description(svc: windows::Win32::System::Services::SC_HANDLE) -> Option
         QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, Some(&mut buf), &mut needed)
     };
     r.ok()?;
+    if buf.len() < std::mem::size_of::<SERVICE_DESCRIPTIONW>() {
+        return None;
+    }
     let desc = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const SERVICE_DESCRIPTIONW) };
     pwstr_to_string(desc.lpDescription)
 }
@@ -308,13 +311,19 @@ fn query_config(
     let deps = if cfg.lpDependencies.is_null() {
         Vec::new()
     } else {
+        // Stay inside the buffer: the list is double-NUL terminated, but a
+        // truncated buffer must never be read past its end.
+        let end = unsafe { buf.as_mut_ptr().add(buf.len()) as *mut u16 };
         let mut v = Vec::new();
         unsafe {
             let mut p = cfg.lpDependencies.0;
-            loop {
+            while p < end {
                 let start = p;
-                while *p != 0 {
+                while p < end && *p != 0 {
                     p = p.add(1);
+                }
+                if p >= end {
+                    break;
                 }
                 let len = p.offset_from(start) as usize;
                 if len > 0 {
@@ -323,9 +332,10 @@ fn query_config(
                     )));
                 }
                 p = p.add(1);
-                if *p == 0 {
+                if p >= end || *p == 0 {
                     break;
                 }
+                p = p.add(1);
             }
         }
         v
@@ -345,6 +355,9 @@ struct SvcMeta {
     account: Option<String>,
     binary_path: Option<String>,
     dependencies: Vec<String>,
+    /// When the metadata was fetched; refreshed after 60 s so
+    /// reconfigured services do not stay stale forever.
+    at: SystemTime,
 }
 
 #[cfg(windows)]
@@ -399,9 +412,12 @@ fn collect_services(
             }
             let display = pwstr_to_string(e.lpDisplayName).unwrap_or_else(|| name.clone());
             let pid = e.ServiceStatusProcess.dwProcessId;
-            // Metadata is stable: fetch once per service name.
-            let meta = if let Some(m) = cache.get(&name) {
-                m.clone()
+            // Metadata is mostly stable: refetch at most every 60 s.
+            let stale = cache
+                .get(&name)
+                .is_none_or(|m| m.at.elapsed().is_ok_and(|d| d.as_secs() >= 60));
+            let meta = if !stale {
+                cache.get(&name).unwrap().clone()
             } else {
                 use windows::Win32::System::Services::{
                     CloseServiceHandle, OpenServiceW, SERVICE_QUERY_CONFIG,
@@ -420,6 +436,7 @@ fn collect_services(
                             account,
                             binary_path,
                             dependencies,
+                            at: SystemTime::now(),
                         }
                     }
                     Err(_) => SvcMeta {
@@ -428,6 +445,7 @@ fn collect_services(
                         account: None,
                         binary_path: None,
                         dependencies: Vec::new(),
+                        at: SystemTime::now(),
                     },
                 };
                 cache.insert(name.clone(), m.clone());
@@ -703,12 +721,9 @@ pub fn spawn_worker(interval_ms: u32) -> (Worker, Receiver<Snapshot>) {
             if tx.send(snap).is_err() {
                 break;
             }
-            // Wait `interval_ms` in slices so Pause takes effect promptly.
-            let mut waited = 0u32;
-            while waited < interval_ms {
-                std::thread::sleep(Duration::from_millis(100));
-                waited += 100;
-            }
+            // One sleep of the full interval: slicing at 100 ms would
+            // silently double a 50 ms setting. Pause is checked next loop.
+            std::thread::sleep(Duration::from_millis(interval_ms as u64));
         }
     });
     (Worker { paused }, rx)

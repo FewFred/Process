@@ -227,9 +227,11 @@ pub struct AppView {
     sig_tx: std::sync::mpsc::Sender<(CacheKey, Option<crate::signature::SigInfo>)>,
     sig_cache: HashMap<CacheKey, Option<crate::signature::SigInfo>>,
     sig_pending: HashSet<CacheKey>,
-    suspended: HashSet<u32>,
-    history: HashMap<u32, Vec<(f32, u64, u64, u64)>>,
+    suspended: HashSet<CacheKey>,
+    history: HashMap<CacheKey, Vec<(f32, u64, u64, u64)>>,
     pinned: HashSet<String>,
+    pinned_epoch: u64,
+    visible_cache: Option<(VisibleKey, Vec<ProcInfo>)>,
     last_pid: Option<u32>,
     restored: bool,
     list_mode: ListMode,
@@ -245,6 +247,20 @@ pub struct AppView {
 /// Cache keyed by (pid, start_time) so PID recycling never serves stale data.
 type CacheKey = (u32, u64);
 
+/// Identity of a filtered/sorted list computation, for caching.
+type VisibleKey = (
+    SystemTime,
+    String,
+    ListFilter,
+    SortKey,
+    u32,
+    u64,
+    Option<u16>,
+    String,
+    String,
+    u64,
+);
+
 impl AppView {
     fn is_pinned(&self, p: &ProcInfo) -> bool {
         p.exe
@@ -259,15 +275,22 @@ impl AppView {
         let (worker, rx) = collect::spawn_worker(interval_ms);
         let (dns_tx, dns_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        // Single DNS worker thread: one getnameinfo at a time, no thread storm.
+        // DNS dispatcher: one lookup thread per IP, with a 5 s deadline so a
+        // stuck getnameinfo never blocks the queue or leaves pending forever.
         let (dns_queue_tx, dns_queue_rx) = mpsc::channel::<IpAddr>();
         {
             let tx = dns_tx.clone();
             std::thread::spawn(move || {
                 while let Ok(ip) = dns_queue_rx.recv() {
-                    if tx.send((ip, crate::dns::reverse_lookup(ip))).is_err() {
-                        break;
-                    }
+                    let tx = tx.clone();
+                    let (done_tx, done_rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = done_tx.send(crate::dns::reverse_lookup(ip));
+                    });
+                    std::thread::spawn(move || {
+                        let host = done_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(None);
+                        let _ = tx.send((ip, host));
+                    });
                 }
             });
         }
@@ -412,6 +435,8 @@ impl AppView {
             suspended: HashSet::new(),
             history: HashMap::new(),
             pinned: settings.pinned.into_iter().collect(),
+            pinned_epoch: 0,
+            visible_cache: None,
             last_pid: settings.last_pid,
             restored: false,
             list_mode: ListMode::Processes,
@@ -448,10 +473,14 @@ impl AppView {
             got_snap = true;
             if self.last_taken != Some(snap.taken_at) {
                 self.last_taken = Some(snap.taken_at);
-                let alive: HashSet<u32> = snap.processes.iter().map(|p| p.pid).collect();
-                self.history.retain(|pid, _| alive.contains(pid));
+                let alive: HashSet<CacheKey> = snap
+                    .processes
+                    .iter()
+                    .map(|p| (p.pid, p.start_time))
+                    .collect();
+                self.history.retain(|key, _| alive.contains(key));
                 for p in &snap.processes {
-                    let entry = self.history.entry(p.pid).or_default();
+                    let entry = self.history.entry((p.pid, p.start_time)).or_default();
                     entry.push((p.cpu, p.memory, p.disk_read, p.disk_written));
                     if entry.len() > 60 {
                         entry.remove(0);
@@ -602,13 +631,35 @@ impl AppView {
         }
     }
 
-    fn visible_processes(&self) -> Vec<ProcInfo> {
+    fn visible_processes(&mut self) -> Vec<ProcInfo> {
         let Some(snap) = &self.snapshot else {
             return Vec::new();
         };
+        let key: VisibleKey = (
+            snap.taken_at,
+            self.query.clone(),
+            self.filter,
+            self.sort,
+            self.cpu_min.to_bits(),
+            self.mem_min_mb,
+            self.net_port,
+            self.net_ip.clone(),
+            self.net_state.clone(),
+            self.pinned_epoch,
+        );
+        if let Some((cached_key, cached)) = &self.visible_cache {
+            if *cached_key == key {
+                return cached.clone();
+            }
+        }
+        // Index sockets once instead of scanning the whole table per process.
+        let mut by_pid: HashMap<u32, Vec<&SocketInfo>> = HashMap::new();
+        for s in &snap.sockets {
+            by_pid.entry(s.pid).or_default().push(s);
+        }
         let mut v = filter_sort(
             &snap.processes,
-            &snap.sockets,
+            &by_pid,
             &self.query,
             self.filter,
             self.sort,
@@ -622,6 +673,7 @@ impl AppView {
             // Stable: pinned first, the active sort order is preserved.
             v.sort_by_key(|p| !self.is_pinned(p));
         }
+        self.visible_cache = Some((key, v.clone()));
         v
     }
 
@@ -1447,6 +1499,7 @@ impl AppView {
                         if !this.pinned.remove(&pin_key) {
                             this.pinned.insert(pin_key.clone());
                         }
+                        this.pinned_epoch += 1;
                         this.save_settings();
                         cx.notify();
                     })),
@@ -1550,18 +1603,19 @@ impl AppView {
                     })),
             );
         }
-        let suspended = self.suspended.contains(&p.pid);
+        let suspend_key: CacheKey = (p.pid, p.start_time);
+        let suspended = self.suspended.contains(&suspend_key);
         actions = actions.child(
             Button::new("suspend")
                 .label(if suspended { "Reprendre" } else { "Suspendre" })
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    let r = if this.suspended.contains(&pid) {
+                    let r = if this.suspended.contains(&suspend_key) {
                         crate::control::resume_process(pid).map(|()| {
-                            this.suspended.remove(&pid);
+                            this.suspended.remove(&suspend_key);
                         })
                     } else {
                         crate::control::suspend_process(pid).map(|()| {
-                            this.suspended.insert(pid);
+                            this.suspended.insert(suspend_key);
                         })
                     };
                     match r {
@@ -1857,7 +1911,11 @@ impl AppView {
             );
         }
         if matches!(self.detail_view, DetailView::All | DetailView::Memory) {
-            let hist = self.history.get(&pid).cloned().unwrap_or_default();
+            let hist = self
+                .history
+                .get(&(pid, p.start_time))
+                .cloned()
+                .unwrap_or_default();
             if hist.len() >= 2 {
                 let points: Vec<(f32, u64, u64, u64)> = hist
                     .iter()
@@ -2038,7 +2096,7 @@ impl AppView {
                 env_rows = env_rows.child(
                     div()
                         .text_xs()
-                        .child(line.chars().take(120).collect::<String>()),
+                        .child(redact_env(line).chars().take(120).collect::<String>()),
                 );
             }
             body = body.child(
@@ -2506,6 +2564,30 @@ impl Render for AppView {
     }
 }
 
+/// Masque la valeur des variables d'environnement dont le nom évoque un
+/// secret (jeton, mot de passe, clé). L'export exclut l'environnement.
+fn redact_env(line: &str) -> String {
+    let Some((key, _)) = line.split_once('=') else {
+        return line.to_owned();
+    };
+    let k = key.to_uppercase();
+    const SENSITIVE: &[&str] = &[
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "API_KEY",
+        "_KEY",
+        "CREDENTIAL",
+        "PRIVATE",
+    ];
+    if SENSITIVE.iter().any(|needle| k.contains(needle)) {
+        format!("{key}=***")
+    } else {
+        line.to_owned()
+    }
+}
+
 /// Accepte les libellés anglais et français des états de socket.
 fn state_matches(state: &str, needle: &str) -> bool {
     let n = needle.to_lowercase();
@@ -2517,7 +2599,7 @@ fn state_matches(state: &str, needle: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn filter_sort(
     processes: &[ProcInfo],
-    sockets: &[SocketInfo],
+    sockets_by_pid: &HashMap<u32, Vec<&SocketInfo>>,
     query: &str,
     filter: ListFilter,
     sort: SortKey,
@@ -2538,18 +2620,19 @@ fn filter_sort(
                 return false;
             }
             if net_active {
-                let ok = sockets.iter().any(|s| {
-                    s.pid == p.pid
-                        && net_port
+                let ok = sockets_by_pid.get(&p.pid).is_some_and(|list| {
+                    list.iter().any(|s| {
+                        net_port
                             .is_none_or(|port| s.local_port == port || s.remote_port == Some(port))
-                        && (net_ip.is_empty()
-                            || s.remote_ip
-                                .as_deref()
-                                .unwrap_or("")
-                                .to_lowercase()
-                                .contains(&net_ip))
-                        && (net_state.is_empty()
-                            || state_matches(s.state.unwrap_or(""), &net_state))
+                            && (net_ip.is_empty()
+                                || s.remote_ip
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_lowercase()
+                                    .contains(&net_ip))
+                            && (net_state.is_empty()
+                                || state_matches(s.state.unwrap_or(""), &net_state))
+                    })
                 });
                 if !ok {
                     return false;
@@ -2584,6 +2667,14 @@ fn filter_sort(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn redact_env_masks_secrets_only() {
+        assert_eq!(redact_env("GITHUB_TOKEN=abc123"), "GITHUB_TOKEN=***");
+        assert_eq!(redact_env("API_KEY=xyz"), "API_KEY=***");
+        assert_eq!(redact_env("Path=C:\\Windows"), "Path=C:\\Windows");
+        assert_eq!(redact_env("no-equals"), "no-equals");
+    }
 
     #[test]
     fn state_matches_french_and_raw_labels() {
@@ -2633,7 +2724,7 @@ mod tests {
         assert_eq!(
             filter_sort(
                 &sample(),
-                &[],
+                &HashMap::new(),
                 "a",
                 ListFilter::All,
                 SortKey::Name,
@@ -2649,7 +2740,7 @@ mod tests {
         assert_eq!(
             filter_sort(
                 &sample(),
-                &[],
+                &HashMap::new(),
                 "30",
                 ListFilter::All,
                 SortKey::Name,
@@ -2665,7 +2756,7 @@ mod tests {
         assert_eq!(
             filter_sort(
                 &sample(),
-                &[],
+                &HashMap::new(),
                 "c:\\",
                 ListFilter::All,
                 SortKey::Name,
@@ -2680,7 +2771,7 @@ mod tests {
         );
         assert!(filter_sort(
             &sample(),
-            &[],
+            &HashMap::new(),
             "zzz",
             ListFilter::All,
             SortKey::Name,
@@ -2696,7 +2787,19 @@ mod tests {
     #[test]
     fn filters_drop_non_matching_processes() {
         let count = |f: ListFilter| {
-            filter_sort(&sample(), &[], "", f, SortKey::Name, 0.0, 0, None, "", "").len()
+            filter_sort(
+                &sample(),
+                &HashMap::new(),
+                "",
+                f,
+                SortKey::Name,
+                0.0,
+                0,
+                None,
+                "",
+                "",
+            )
+            .len()
         };
         assert_eq!(count(ListFilter::All), 3);
         assert_eq!(count(ListFilter::Network), 2);
@@ -2707,7 +2810,7 @@ mod tests {
 
     #[test]
     fn net_filters_match_socket_port_ip_and_state() {
-        let socks = vec![SocketInfo {
+        let socks = [SocketInfo {
             pid: 2,
             proto: "tcp",
             local_ip: "0.0.0.0".into(),
@@ -2717,10 +2820,12 @@ mod tests {
             state: Some("established"),
             is_listen: false,
         }];
+        let by_pid: HashMap<u32, Vec<&SocketInfo>> =
+            socks.iter().map(|s| (s.pid, vec![s])).collect();
         let pids = |port: Option<u16>, ip: &str, state: &str| -> Vec<u32> {
             filter_sort(
                 &sample(),
-                &socks,
+                &by_pid,
                 "",
                 ListFilter::All,
                 SortKey::Pid,
@@ -2746,7 +2851,7 @@ mod tests {
         let pids = |sort: SortKey| -> Vec<u32> {
             filter_sort(
                 &sample(),
-                &[],
+                &HashMap::new(),
                 "",
                 ListFilter::All,
                 sort,
@@ -2799,7 +2904,7 @@ mod threshold_tests {
         assert_eq!(
             filter_sort(
                 &all,
-                &[],
+                &HashMap::new(),
                 "",
                 ListFilter::All,
                 SortKey::Pid,
@@ -2817,7 +2922,7 @@ mod threshold_tests {
         assert_eq!(
             filter_sort(
                 &all,
-                &[],
+                &HashMap::new(),
                 "",
                 ListFilter::All,
                 SortKey::Pid,
