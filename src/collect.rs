@@ -558,7 +558,8 @@ pub fn file_version(path: &Path) -> FileVersion {
                 && !ptr.is_null()
                 && len >= 4
             {
-                let words = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+                let words =
+                    unsafe { std::slice::from_raw_parts(ptr as *const u16, (len / 2) as usize) };
                 for pair in words.as_chunks::<2>().0 {
                     prefixes.push(format!(
                         "\\StringFileInfo\\{:04x}{:04x}\\",

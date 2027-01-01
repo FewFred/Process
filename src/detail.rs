@@ -144,7 +144,7 @@ pub fn collect_detail(pid: u32) -> ProcessDetail {
                 let _ = unsafe { CloseHandle(h) };
             }
             Err(_) => {
-                if detail.modules.is_empty() && detail.thread_count.is_none() {
+                if detail.modules.is_empty() {
                     detail.error = Some("Accès refusé : processus système ou protégé.".to_owned());
                 }
             }

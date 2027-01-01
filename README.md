@@ -6,7 +6,7 @@ Liste les processus en temps réel, inspecte leurs détails (identité, mémoire
 
 ## Fonctionnalités
 
-- Liste des processus avec recherche (nom, PID, chemin, ligne de commande), tri (nom, PID, CPU, mémoire, écoute), filtres (tous, réseau, écoute, connexions, refusés) et seuils CPU / mémoire. Arbre parent/enfants par indentation.
+- Liste des processus avec recherche (nom, PID, chemin, ligne de commande), tri (nom, PID, CPU, mémoire, écoute), filtres (tous, réseau, écoute, connexions, refusés) et seuils CPU / mémoire. 
 - Panneau de détail : identité (avec SHA-256 et signature Authenticode), mémoire et ressources, historique CPU, modules chargés, variables d'environnement, services hébergés, ports en écoute et connexions actives (DNS inverse inclus, agrégation par destination).
 - Actions : terminer (avec confirmation), suspendre/reprendre, changer la priorité, limiter l'affinité CPU, démarrer/arrêter/mettre en pause les services, copier le rapport, exporter `.txt` ou `.json`, ouvrir le dossier de l'exécutable.
 - Pause de la collecte, thème clair / sombre au design warm monochrome, préférences persistées dans `settings.txt` à côté de l'exécutable (thème, tri, filtre, intervalle de rafraîchissement).
@@ -60,4 +60,4 @@ L'interface se rafraîchit toutes les 200 ms (modifiable dans `settings.txt`). L
 
 ## Licence
 
-MIT. Voir le fichier `LICENSE`. Version actuelle : **0.6.0**.
+MIT. Voir le fichier `LICENSE`. Version actuelle : **0.6.1**.

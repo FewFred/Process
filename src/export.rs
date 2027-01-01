@@ -30,6 +30,11 @@ fn jstr(v: &Option<String>) -> String {
     }
 }
 
+fn json_opt<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map(|x| x.to_string())
+        .unwrap_or_else(|| "null".to_owned())
+}
+
 fn jarr(items: &[String]) -> String {
     let v: Vec<String> = items
         .iter()
@@ -140,7 +145,7 @@ pub fn build_json(
             json_escape(&s.local_ip),
             s.local_port,
             jstr(&s.remote_ip.clone()),
-            s.remote_port.unwrap_or(0),
+            json_opt(s.remote_port),
             jstr(&host),
             jstr(&s.state.map(str::to_owned)),
             json_escape(&report::describe_conn(s, dns))
@@ -164,11 +169,10 @@ pub fn build_json(
         out.push_str("],\n");
         out.push_str(&format!(
             "  \"thread_count\": {},\n  \"handle_count\": {},\n",
-            d.thread_count.unwrap_or(0),
-            d.handle_count.unwrap_or(0)
+            json_opt(d.thread_count),
+            json_opt(d.handle_count)
         ));
     }
-    out.push_str(&format!("  \"environ\": {}\n", jarr(&p.environ)));
     out.push('}');
     out
 }

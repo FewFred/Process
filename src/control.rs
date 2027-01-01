@@ -105,10 +105,17 @@ pub fn set_priority(pid: u32, class: u32) -> Result<(), String> {
     {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{
-            OpenProcess, SetPriorityClass, PROCESS_SET_INFORMATION,
+            OpenProcess, SetPriorityClass, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_INFORMATION,
         };
-        let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
-            .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
         let r = unsafe {
             SetPriorityClass(
                 h,
@@ -130,10 +137,17 @@ pub fn set_affinity(pid: u32, mask: usize) -> Result<(), String> {
     {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{
-            OpenProcess, SetProcessAffinityMask, PROCESS_SET_INFORMATION,
+            OpenProcess, SetProcessAffinityMask, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_INFORMATION,
         };
-        let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
-            .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
         let r = unsafe { SetProcessAffinityMask(h, mask) };
         let _ = unsafe { CloseHandle(h) };
         r.map_err(|e| format!("SetProcessAffinityMask({pid}): {e}"))
@@ -151,10 +165,17 @@ pub fn set_affinity_all(pid: u32) -> Result<(), String> {
     {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{
-            GetProcessAffinityMask, OpenProcess, SetProcessAffinityMask, PROCESS_SET_INFORMATION,
+            GetProcessAffinityMask, OpenProcess, SetProcessAffinityMask,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
         };
-        let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
-            .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
         let mut process_mask = 0usize;
         let mut system_mask = 0usize;
         let r = unsafe { GetProcessAffinityMask(h, &mut process_mask, &mut system_mask) };

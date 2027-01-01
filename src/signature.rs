@@ -124,7 +124,7 @@ fn verify_catalog(w: &[u16]) -> Option<(i32, Option<String>)> {
             None,
         )
         .ok()?;
-        let hfile = CreateFileW(
+        let hfile = match CreateFileW(
             PCWSTR(w.as_ptr()),
             GENERIC_READ.0,
             FILE_SHARE_READ,
@@ -132,8 +132,13 @@ fn verify_catalog(w: &[u16]) -> Option<(i32, Option<String>)> {
             OPEN_EXISTING,
             FILE_FLAGS_AND_ATTRIBUTES(0),
             None,
-        )
-        .ok()?;
+        ) {
+            Ok(h) => h,
+            Err(_) => {
+                let _ = CryptCATAdminReleaseContext(hcatadmin, 0);
+                return None;
+            }
+        };
         let result = catalog_verify(hcatadmin, hfile, w);
         let _ = windows::Win32::Foundation::CloseHandle(hfile);
         let _ = CryptCATAdminReleaseContext(hcatadmin, 0);

@@ -91,11 +91,11 @@ pub fn file(path: &std::path::Path) -> Option<String> {
         }
         total += n as u64;
         tail.extend_from_slice(&block[..n]);
-        while tail.len() >= 64 {
-            let (head, rest) = tail.split_at(64);
-            compress(&mut h, head.try_into().unwrap());
-            tail = rest.to_vec();
+        let (full, rest) = tail.as_chunks::<64>();
+        for chunk in full {
+            compress(&mut h, chunk);
         }
+        tail = rest.to_vec();
     }
     let mut padded = tail;
     padded.push(0x80);

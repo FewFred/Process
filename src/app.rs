@@ -425,14 +425,12 @@ impl AppView {
         theme_mode(view.dark, cx);
         // Focus the list immediately: keyboard navigation works without a click.
         window.focus(&view.list_focus, cx);
-        let focus = view.list_focus.clone();
-        window.on_window_should_close(cx, move |window, _cx| {
+        window.on_window_should_close(cx, |window, _cx| {
             let b = window.bounds();
             crate::settings::save_window_size(
                 b.size.width.to_i32().max(0) as u32,
                 b.size.height.to_i32().max(0) as u32,
             );
-            let _ = &focus;
             true
         });
         view
@@ -440,8 +438,10 @@ impl AppView {
 
     fn drain(&mut self) -> bool {
         let mut changed = false;
+        let mut got_snap = false;
         while let Ok(snap) = self.rx.try_recv() {
             changed = true;
+            got_snap = true;
             if self.last_taken != Some(snap.taken_at) {
                 self.last_taken = Some(snap.taken_at);
                 let alive: HashSet<u32> = snap.processes.iter().map(|p| p.pid).collect();
@@ -510,9 +510,11 @@ impl AppView {
             self.sig_pending.remove(&key);
             self.sig_cache.insert(key, s);
         }
-        if let Some(snap) = &self.snapshot {
-            let sockets = snap.sockets.clone();
-            self.queue_dns(&sockets);
+        if got_snap {
+            if let Some(snap) = &self.snapshot {
+                let sockets = snap.sockets.clone();
+                self.queue_dns(&sockets);
+            }
         }
         changed
     }
@@ -664,7 +666,6 @@ impl AppView {
             .px_5()
             .py_4()
             .border_b_1()
-            .bg(cx.theme().group_box)
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .child(
@@ -933,12 +934,13 @@ impl AppView {
                             .flex_row()
                             .gap_2()
                             .items_center()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Processus"),
-                            )
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(
+                                if self.list_mode == ListMode::Services {
+                                    "Services"
+                                } else {
+                                    "Processus"
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_xs()
@@ -1565,11 +1567,14 @@ impl AppView {
             ("prio-below", "Priorité basse", 0x4000u32),
         ] {
             actions = actions.child(Button::new(id).small().label(label).on_click(cx.listener(
-                move |_, _, window, cx| match crate::control::set_priority(pid, class) {
-                    Ok(()) => {
-                        window.push_notification(format!("Priorité du PID {pid} modifiée."), cx)
+                move |this, _, window, cx| {
+                    this.detail_cache.retain(|k, _| k.0 != pid);
+                    match crate::control::set_priority(pid, class) {
+                        Ok(()) => {
+                            window.push_notification(format!("Priorité du PID {pid} modifiée."), cx)
+                        }
+                        Err(e) => window.push_notification(format!("Échec : {e}"), cx),
                     }
-                    Err(e) => window.push_notification(format!("Échec : {e}"), cx),
                 },
             )));
         }
@@ -1771,7 +1776,6 @@ impl AppView {
 
         // Mémoire et ressources
         let mut rows: Vec<(&str, String)> = vec![
-            ("Working set", fmt_mem(p.memory)),
             ("Mémoire virtuelle", fmt_mem(p.virtual_memory)),
             (
                 "Temps CPU",
@@ -1964,7 +1968,7 @@ impl AppView {
             }
             return self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns);
         }
-        let total: u32 = d.modules.iter().map(|m| m.size).sum();
+        let total: u64 = d.modules.iter().map(|m| m.size as u64).sum();
         let system = d
             .modules
             .iter()
@@ -2492,15 +2496,10 @@ impl Render for AppView {
 
 /// Accepte les libellés anglais et français des états de socket.
 fn state_matches(state: &str, needle: &str) -> bool {
-    let s = state.to_lowercase();
     let n = needle.to_lowercase();
-    let aliases: &[&str] = match s.as_str() {
-        "established" => &["established", "établi"],
-        "listen" => &["listen", "écoute"],
-        "time_wait" => &["time_wait", "time-wait"],
-        _ => &[],
-    };
-    s.contains(&n) || aliases.iter().any(|a| a.contains(&n))
+    let raw = state.to_lowercase().replace(['_', '-'], " ");
+    let fr = crate::model::state_fr(Some(state)).to_lowercase();
+    raw.contains(&n) || fr.contains(&n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2573,6 +2572,17 @@ fn filter_sort(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn state_matches_french_and_raw_labels() {
+        assert!(state_matches("established", "établie"));
+        assert!(state_matches("established", "established"));
+        assert!(state_matches("time_wait", "timewait"));
+        assert!(state_matches("close_wait", "closewait"));
+        assert!(state_matches("closed", "fermée"));
+        assert!(state_matches("listen", "écoute"));
+        assert!(!state_matches("listen", "établie"));
+    }
 
     fn proc(pid: u32, name: &str, cpu: f32, memory: u64, listen: usize, conn: usize) -> ProcInfo {
         ProcInfo {

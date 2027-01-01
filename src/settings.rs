@@ -92,6 +92,15 @@ pub fn save(
     if let Some(pid) = last_pid {
         lines.push_str(&format!("last_pid={pid}\n"));
     }
+    // Preserve the stored window size (written by save_window_size on close).
+    if let Ok(existing) = fs::read_to_string(&p) {
+        for line in existing.lines() {
+            if line.starts_with("window_w=") || line.starts_with("window_h=") {
+                lines.push_str(line);
+                lines.push('\n');
+            }
+        }
+    }
     let _ = fs::write(p, lines);
 }
 
