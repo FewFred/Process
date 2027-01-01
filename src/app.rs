@@ -1,0 +1,1094 @@
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{
+    ActiveTheme, Icon, IconName, Selectable, Sizable, WindowExt,
+};
+use gpui_kit::{
+    AppContext as _, AsyncApp, Context, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
+    Subscription, Task, Window, div,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::Styled as _;
+
+use crate::collect::{self, Worker};
+use crate::dns;
+use crate::model::{
+    fmt_mem, FileVersion, ProcessDetail, ProcInfo, Snapshot, SocketInfo,
+};
+use crate::ports;
+use crate::report;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Pid,
+    Cpu,
+    Memory,
+    Listen,
+}
+
+impl SortKey {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Nom",
+            Self::Pid => "PID",
+            Self::Cpu => "CPU",
+            Self::Memory => "Mémoire",
+            Self::Listen => "Écoute",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Name => "sort-name",
+            Self::Pid => "sort-pid",
+            Self::Cpu => "sort-cpu",
+            Self::Memory => "sort-memory",
+            Self::Listen => "sort-listen",
+        }
+    }
+}
+
+fn shorten(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>())
+    }
+}
+
+
+pub struct AppView {
+    worker: Worker,
+    rx: Receiver<Snapshot>,
+    snapshot: Option<Snapshot>,
+    search: Entity<InputState>,
+    module_search: Entity<InputState>,
+    query: String,
+    module_query: String,
+    only_network: bool,
+    sort: SortKey,
+    selected: Option<u32>,
+    dns_rx: Receiver<(IpAddr, Option<String>)>,
+    dns_tx: std::sync::mpsc::Sender<(IpAddr, Option<String>)>,
+    dns_cache: HashMap<IpAddr, Option<String>>,
+    dns_pending: HashSet<IpAddr>,
+    version_rx: Receiver<(u32, FileVersion)>,
+    version_tx: std::sync::mpsc::Sender<(u32, FileVersion)>,
+    version_cache: HashMap<u32, FileVersion>,
+    version_pending: HashSet<u32>,
+    detail_rx: Receiver<(u32, ProcessDetail)>,
+    detail_tx: std::sync::mpsc::Sender<(u32, ProcessDetail)>,
+    detail_cache: HashMap<u32, ProcessDetail>,
+    detail_pending: HashSet<u32>,
+    dark: bool,
+    _subscriptions: Vec<Subscription>,
+    _poll: Task<()>,
+}
+
+impl AppView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (worker, rx) = collect::spawn_worker();
+        let (dns_tx, dns_rx) = mpsc::channel();
+        let (version_tx, version_rx) = mpsc::channel();
+        let (detail_tx, detail_rx) = mpsc::channel();
+
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Rechercher un nom, un PID, un chemin…")
+        });
+        let module_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filtrer une DLL ou un chemin…")
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(&search, window, |this, state, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.query = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(
+            &module_search,
+            window,
+            |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.module_query = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+
+        let poll = cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.drain();
+                    cx.notify();
+                });
+            }
+        });
+
+        Self {
+            worker,
+            rx,
+            snapshot: None,
+            search,
+            module_search,
+            query: String::new(),
+            module_query: String::new(),
+            only_network: false,
+            sort: SortKey::Name,
+            selected: None,
+            dns_rx,
+            dns_tx,
+            dns_cache: HashMap::new(),
+            dns_pending: HashSet::new(),
+            version_rx,
+            version_tx,
+            version_cache: HashMap::new(),
+            version_pending: HashSet::new(),
+            detail_rx,
+            detail_tx,
+            detail_cache: HashMap::new(),
+            detail_pending: HashSet::new(),
+            dark: false,
+            _subscriptions: subscriptions,
+            _poll: poll,
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Ok(snap) = self.rx.try_recv() {
+            self.snapshot = Some(snap);
+        }
+        while let Ok((ip, host)) = self.dns_rx.try_recv() {
+            self.dns_pending.remove(&ip);
+            self.dns_cache.insert(ip, host);
+        }
+        while let Ok((pid, v)) = self.version_rx.try_recv() {
+            self.version_pending.remove(&pid);
+            self.version_cache.insert(pid, v);
+        }
+        while let Ok((pid, d)) = self.detail_rx.try_recv() {
+            self.detail_pending.remove(&pid);
+            self.detail_cache.insert(pid, d);
+        }
+        if let Some(snap) = &self.snapshot {
+            let sockets = snap.sockets.clone();
+            self.queue_dns(&sockets);
+        }
+    }
+
+    fn queue_dns(&mut self, sockets: &[SocketInfo]) {
+        for s in sockets {
+            if let Some(ip_s) = &s.remote_ip {
+                let Ok(ip) = ip_s.parse::<IpAddr>() else {
+                    continue;
+                };
+                if ip.is_loopback() || ip.is_unspecified() {
+                    continue;
+                }
+                if self.dns_cache.contains_key(&ip) || !self.dns_pending.insert(ip) {
+                    continue;
+                }
+                dns::spawn_lookup(ip, self.dns_tx.clone());
+            }
+        }
+    }
+
+    fn request_version(&mut self, p: &ProcInfo) {
+        let Some(exe) = p.exe.clone() else { return };
+        let pid = p.pid;
+        if self.version_cache.contains_key(&pid) || !self.version_pending.insert(pid) {
+            return;
+        }
+        let tx = self.version_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((pid, collect::file_version(&exe)));
+        });
+    }
+
+    fn request_detail(&mut self, pid: u32) {
+        if self.detail_cache.contains_key(&pid) || !self.detail_pending.insert(pid) {
+            return;
+        }
+        let tx = self.detail_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((pid, crate::detail::collect_detail(pid)));
+        });
+    }
+
+    fn select(&mut self, pid: u32) {
+        self.selected = Some(pid);
+        if let Some(p) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.processes.iter().find(|p| p.pid == pid).cloned())
+        {
+            self.request_version(&p);
+        }
+        self.request_detail(pid);
+    }
+
+    fn visible_processes(&self) -> Vec<ProcInfo> {
+        let Some(snap) = &self.snapshot else {
+            return Vec::new();
+        };
+        let q = self.query.trim().to_lowercase();
+        let mut v: Vec<ProcInfo> = snap
+            .processes
+            .iter()
+            .filter(|p| {
+                if self.only_network && p.listen_count + p.conn_count == 0 {
+                    return false;
+                }
+                q.is_empty()
+                    || p.name.to_lowercase().contains(&q)
+                    || p.pid.to_string().contains(&q)
+                    || p.exe
+                        .as_ref()
+                        .map(|e| e.to_string_lossy().to_lowercase().contains(&q))
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        match self.sort {
+            SortKey::Name => v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            SortKey::Pid => v.sort_by_key(|p| p.pid),
+            SortKey::Cpu => v.sort_by(|a, b| {
+                b.cpu
+                    .partial_cmp(&a.cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            SortKey::Memory => v.sort_by_key(|p| std::cmp::Reverse(p.memory)),
+            SortKey::Listen => v.sort_by_key(|p| std::cmp::Reverse(p.listen_count)),
+        }
+        v
+    }
+
+    fn sockets_for(&self, pid: u32) -> Vec<SocketInfo> {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.sockets.iter().filter(|s| s.pid == pid).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn services_for(&self, pid: u32) -> Vec<crate::model::ServiceInfo> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.services.get(&pid).cloned())
+            .unwrap_or_default()
+    }
+
+    fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let paused = self.worker.paused.load(Ordering::Relaxed);
+        let is_admin = self.snapshot.as_ref().map(|s| s.is_admin).unwrap_or(false);
+        let count = self.snapshot.as_ref().map(|s| s.processes.len()).unwrap_or(0);
+        let age = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.taken_at.elapsed().ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .px_5()
+            .py_4()
+            .border_b_1()
+            .bg(cx.theme().group_box)
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("INSPECTEUR DE PROCESSUS"))
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Process Inspector")),
+            )
+            .child(
+                div()
+                    .size_2()
+                    .rounded_full()
+                    .bg(if paused { cx.theme().warning } else { cx.theme().success }),
+            )
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
+                if paused {
+                    "En pause".to_string()
+                } else {
+                    format!("{count} processus · MAJ il y a {age} s")
+                },
+            ))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_xs()
+                    .px_2()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_color(if is_admin { cx.theme().success } else { cx.theme().warning })
+                    .child(if is_admin { "Administrateur" } else { "Utilisateur standard" }),
+            )
+            .child(
+                Button::new("pause")
+                    .small()
+                    .label(if paused { "Reprendre" } else { "Pause" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let paused = this.worker.paused.load(Ordering::Relaxed);
+                        this.worker.paused.store(!paused, Ordering::Relaxed);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("theme")
+                    .small()
+                    .label(if self.dark { "Clair" } else { "Sombre" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dark = !this.dark;
+                        theme_mode(this.dark, cx);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn render_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = self.visible_processes();
+        let visible_count = visible.len();
+        let net_count = visible
+            .iter()
+            .filter(|p| p.listen_count + p.conn_count > 0)
+            .count();
+
+        let mut rows = div().flex().flex_col();
+        if visible.is_empty() {
+            rows = rows.child(
+                div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Aucun résultat. Modifiez la recherche ou désactivez le filtre réseau."),
+            );
+        }
+        for p in visible {
+            let selected = self.selected == Some(p.pid);
+            let pid = p.pid;
+            let mut row = div()
+                .id(("proc", pid))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select(pid);
+                    cx.notify();
+                }));
+            if selected {
+                row = row.bg(cx.theme().secondary);
+            }
+            row = row.child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shorten(&p.name, 40)),
+            );
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "PID {} · {} · {:.1}% CPU",
+                        p.pid,
+                        fmt_mem(p.memory),
+                        p.cpu
+                    )),
+            );
+            if p.listen_count > 0 || p.conn_count > 0 || p.access_denied {
+                let mut chips = div().flex().flex_row().gap_1().flex_wrap();
+                if p.listen_count > 0 {
+                    chips = chips.child(pill(format!("{} écoute", p.listen_count), cx));
+                }
+                if p.conn_count > 0 {
+                    chips = chips.child(pill(format!("{} conn.", p.conn_count), cx));
+                }
+                if p.access_denied {
+                    chips = chips.child(pill("Accès refusé".to_string(), cx));
+                }
+                row = row.child(chips);
+            }
+            rows = rows.child(row);
+        }
+
+        let mut sort_row = div().flex().flex_row().gap_1().flex_wrap().items_center();
+        for key in [
+            SortKey::Name,
+            SortKey::Pid,
+            SortKey::Cpu,
+            SortKey::Memory,
+            SortKey::Listen,
+        ] {
+            sort_row = sort_row.child(
+                Button::new(key.id())
+                    .small()
+                    .selected(self.sort == key)
+                    .label(key.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sort = key;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .w_96()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().group_box)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("Processus"))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                                "{visible_count} affichés"
+                            )))
+                            .when(net_count > 0, |this| {
+                                this.child(div().text_xs().text_color(cx.theme().success).child(format!(
+                                    "{net_count} avec réseau"
+                                )))
+                            }),
+                    )
+                    .child(
+                        Input::new(&self.search)
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).small()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Trier"))
+                            .child(sort_row),
+                    )
+                    .child(
+                        Switch::new("network-only")
+                            .small()
+                            .label("Réseau uniquement")
+                            .checked(self.only_network)
+                            .on_change(cx.listener(|this, next, _, cx| {
+                                this.only_network = *next;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(rows))
+    }
+
+    fn render_detail(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let Some(pid) = self.selected else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .text_color(cx.theme().muted_foreground)
+                .child("Sélectionnez un processus pour voir son identité, ses services et son réseau.")
+                .into_any_element();
+        };
+        let Some(p) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.processes.iter().find(|p| p.pid == pid).cloned())
+        else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .p_4()
+                .text_color(cx.theme().muted_foreground)
+                .child("Processus terminé ou plus présent.")
+                .into_any_element();
+        };
+        let sockets = self.sockets_for(pid);
+        let services = self.services_for(pid);
+        let version = self.version_cache.get(&pid).cloned();
+        let detail = self.detail_cache.get(&pid).cloned();
+        let listens: Vec<&SocketInfo> = sockets.iter().filter(|s| s.is_listen).collect();
+        let conns: Vec<&SocketInfo> = sockets.iter().filter(|s| !s.is_listen).collect();
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p_5();
+
+        // Hero
+        let mut hero = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_5()
+            .bg(cx.theme().group_box)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("PROCESSUS"))
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shorten(&p.name, 50)),
+            );
+        let mut meta = div().flex().flex_row().gap_1().flex_wrap();
+        meta = meta.child(pill(format!("PID {}", p.pid), cx));
+        if let Some(ppid) = p.ppid {
+            meta = meta.child(pill(format!("Parent {ppid}"), cx));
+        }
+        meta = meta.child(pill(
+            if p.access_denied { "Accès refusé" } else { "Accès OK" }.to_string(),
+            cx,
+        ));
+        hero = hero.child(meta);
+        if let Some(exe) = &p.exe {
+            hero = hero.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(shorten(&exe.display().to_string(), 90)),
+            );
+        }
+        body = body.child(hero);
+
+        // KPI
+        let mut kpis = div().flex().flex_row().gap_2().flex_wrap();
+        for (label, value) in [
+            ("CPU", format!("{:.1}%", p.cpu)),
+            ("Mémoire", fmt_mem(p.memory)),
+            ("Ports en écoute", listens.len().to_string()),
+            ("Connexions", conns.len().to_string()),
+            ("Services", services.len().to_string()),
+        ] {
+            kpis = kpis.child(
+                div()
+                    .flex_1()
+                    .min_w_24()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_4()
+                    .bg(cx.theme().group_box)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(value)),
+            );
+        }
+        body = body.child(kpis);
+
+        // Actions
+        let exe = p.exe.clone();
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .p_4()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
+            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("Actions"));
+        let kill_pid = p.pid;
+        let kill_name = p.name.clone();
+        actions = actions.child(
+            Button::new("kill")
+                .danger()
+                .label("Terminer")
+                .on_click(cx.listener(move |_this, _, window, cx| {
+                    let pid = kill_pid;
+                    let name = kill_name.clone();
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        alert
+                            .title(format!("Terminer « {name} » ?"))
+                            .description("Cette action est irréversible.")
+                            .confirm()
+                            .ok_text("Terminer")
+                            .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                            .on_ok(move |_, window, cx| {
+                                match collect::terminate_process(pid) {
+                                    Ok(()) => {
+                                        window.push_notification(
+                                            format!("Processus {pid} terminé."),
+                                            cx,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        window.push_notification(format!("Échec : {e}"), cx);
+                                    }
+                                }
+                                true
+                            })
+                    });
+                })),
+        );
+        actions = actions.child(
+            Button::new("copy-report")
+                .label("Copier le rapport")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let Some(p) = this
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.processes.iter().find(|p| p.pid == pid).cloned())
+                    else {
+                        return;
+                    };
+                    let report = report::build_report(
+                        &p,
+                        this.version_cache.get(&pid),
+                        &this.services_for(pid),
+                        &this.sockets_for(pid),
+                        &this.dns_cache,
+                    );
+                    let app: &mut gpui_kit::App = cx;
+                    app.write_to_clipboard(gpui_kit::ClipboardItem::new_string(report));
+                    cx.notify();
+                })),
+        );
+        if let Some(exe_path) = exe {
+            actions = actions.child(
+                Button::new("open-folder")
+                    .label("Ouvrir le dossier")
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        collect::open_file_location(&exe_path);
+                    })),
+            );
+        }
+        body = body.child(actions);
+
+        // Identité
+        let mut identity = DescriptionList::new()
+            .columns(2)
+            .bordered(false)
+            .child(DescriptionItem::new("PID").value(p.pid.to_string()))
+            .child(DescriptionItem::new("Parent").value(
+                p.ppid
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "Inconnu".into()),
+            ))
+            .child(DescriptionItem::new("Chemin").value(
+                p.exe
+                    .as_ref()
+                    .map(|e| e.display().to_string())
+                    .unwrap_or_else(|| "Inaccessible".into()),
+            ))
+            .child(DescriptionItem::new("Commande").value(
+                if p.cmd.is_empty() {
+                    "Inaccessible".into()
+                } else {
+                    p.cmd.join(" ")
+                },
+            ))
+            .child(DescriptionItem::new("CPU").value(format!("{:.1}%", p.cpu)))
+            .child(DescriptionItem::new("Mémoire").value(fmt_mem(p.memory)));
+        match &version {
+            Some(v) => {
+                if let Some(x) = &v.company {
+                    identity = identity.child(DescriptionItem::new("Éditeur").value(x.clone()));
+                }
+                if let Some(x) = &v.description {
+                    identity = identity.child(DescriptionItem::new("Description").value(x.clone()));
+                }
+                if let Some(x) = &v.version {
+                    identity = identity.child(DescriptionItem::new("Version").value(x.clone()));
+                }
+                if let Some(x) = &v.product {
+                    identity = identity.child(DescriptionItem::new("Produit").value(x.clone()));
+                }
+            }
+            None => {
+                identity = identity.child(
+                    DescriptionItem::new("Métadonnées").value("Lecture du fichier en cours…"),
+                );
+            }
+        }
+        body = body.child(section("Identité", cx).child(identity));
+
+        // Mémoire et ressources
+        let mut rows: Vec<(&str, String)> = vec![
+            ("Working set", fmt_mem(p.memory)),
+            ("Mémoire virtuelle", fmt_mem(p.virtual_memory)),
+            ("Temps CPU", crate::model::fmt_duration(p.accumulated_cpu_time)),
+            ("Durée d'exécution", crate::model::fmt_duration(p.run_time)),
+            ("Démarrage", crate::model::fmt_unix(p.start_time)),
+            ("Disque lu", fmt_mem(p.disk_read)),
+            ("Disque écrit", fmt_mem(p.disk_written)),
+            ("Utilisateur", p.user_id.clone().unwrap_or_else(|| "Inconnu".into())),
+            (
+                "Session",
+                p.session_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "Inconnue".into()),
+            ),
+        ];
+        if let Some(d) = &detail {
+            if let Some(m) = &d.memory {
+                rows.push(("Working set (pic)", fmt_mem(m.peak_working_set as u64)));
+                rows.push(("Pagefile", fmt_mem(m.pagefile_usage as u64)));
+                rows.push(("Pagefile (pic)", fmt_mem(m.peak_pagefile_usage as u64)));
+                rows.push(("Mémoire privée", fmt_mem(m.private_usage as u64)));
+                rows.push(("Page faults", m.page_faults.to_string()));
+            }
+            if let Some(n) = d.thread_count {
+                rows.push(("Threads", n.to_string()));
+            }
+            if let Some(n) = d.handle_count {
+                rows.push(("Handles", n.to_string()));
+            }
+            if let Some(pr) = &d.priority {
+                rows.push(("Priorité", pr.clone()));
+            }
+        } else {
+            rows.push(("Modules / threads / handles", "Chargement en cours…".into()));
+        }
+        let mut memory = DescriptionList::new().columns(2).bordered(false);
+        for (k, v) in rows {
+            memory = memory.child(DescriptionItem::new(k).value(v));
+        }
+        let mut memory_section = section("Mémoire et ressources", cx).child(memory);
+        if let Some(err) = detail.as_ref().and_then(|d| d.error.as_ref()) {
+            memory_section = memory_section.child(
+                div().text_xs().text_color(cx.theme().warning).child(err.clone()),
+            );
+        }
+        body = body.child(memory_section);
+
+        // Modules
+        let mut modules_section = section(
+            format!(
+                "Modules chargés (DLL){}",
+                detail
+                    .as_ref()
+                    .map(|d| format!(" · {}", d.modules.len()))
+                    .unwrap_or_default()
+            ),
+            cx,
+        )
+        .child(Input::new(&self.module_search).cleanable(true));
+        let Some(d) = &detail else {
+            modules_section = modules_section.child(
+                div().text_sm().text_color(cx.theme().muted_foreground).child(
+                    "Lecture des modules en cours…",
+                ),
+            );
+            body = body.child(modules_section);
+            // Continue to services/network below.
+            return self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns);
+        };
+        if d.modules.is_empty() {
+            modules_section = modules_section.child(
+                div().text_sm().text_color(cx.theme().muted_foreground).child(
+                    "Aucun module détecté.",
+                ),
+            );
+            body = body.child(modules_section);
+            return self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns);
+        }
+        let total: u32 = d.modules.iter().map(|m| m.size).sum();
+        let system = d
+            .modules
+            .iter()
+            .filter(|m| m.path.to_lowercase().contains("\\windows\\"))
+            .count();
+        let mut chips = div().flex().flex_row().gap_1().flex_wrap();
+        chips = chips.child(pill(format!("Total {} Mo", total / 1_048_576), cx));
+        chips = chips.child(pill(format!("{system} système"), cx));
+        chips = chips.child(pill(format!("{} externe", d.modules.len() - system), cx));
+        modules_section = modules_section.child(chips);
+        let q = self.module_query.trim().to_lowercase();
+        let mut module_rows = div().flex().flex_col().gap_2();
+        for m in d
+            .modules
+            .iter()
+            .filter(|m| q.is_empty() || m.name.to_lowercase().contains(&q) || m.path.to_lowercase().contains(&q))
+        {
+            module_rows = module_rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(cx.theme().radius)
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(shorten(&m.name, 60)))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                        "0x{:X} · {}",
+                        m.base,
+                        fmt_mem(m.size as u64)
+                    )))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(shorten(&m.path, 90))),
+            );
+        }
+        modules_section = modules_section
+            .child(div().h_96().overflow_y_scrollbar().child(module_rows));
+        body = body.child(modules_section);
+
+        // Environnement
+        if !p.environ.is_empty() {
+            let mut env_rows = div().flex().flex_col().gap_1();
+            for line in &p.environ {
+                env_rows = env_rows.child(
+                    div().text_xs().child(line.chars().take(120).collect::<String>()),
+                );
+            }
+            body = body.child(
+                section(format!("Variables d'environnement · {}", p.environ.len()), cx)
+                    .child(div().h_56().overflow_y_scrollbar().child(env_rows)),
+            );
+        }
+
+        self.finish_detail(body, cx, pid, &services, &sockets, &listens, &conns)
+    }
+
+    fn finish_detail(
+        &mut self,
+        mut body: gpui_kit::Div,
+        cx: &mut Context<Self>,
+        _pid: u32,
+        services: &[crate::model::ServiceInfo],
+        sockets: &[SocketInfo],
+        listens: &[&SocketInfo],
+        conns: &[&SocketInfo],
+    ) -> gpui_kit::AnyElement {
+        // Services
+        let mut services_section = section(
+            format!("Services Windows hébergés · {}", services.len()),
+            cx,
+        );
+        if services.is_empty() {
+            services_section = services_section.child(
+                div().text_sm().text_color(cx.theme().muted_foreground).child(
+                    "Aucun service Windows associé à ce PID.",
+                ),
+            );
+        }
+        for s in services {
+            let running = s.state.contains("cours") || s.state.contains("Exécution");
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .size_2()
+                        .rounded_full()
+                        .bg(if running { cx.theme().success } else { cx.theme().muted }),
+                )
+                .child(
+                    div().text_sm().font_weight(FontWeight::SEMIBOLD).child(shorten(
+                        &format!("{} · {}", s.display_name, s.name),
+                        70,
+                    )),
+                )
+                .child(pill(s.state.clone(), cx));
+            if let Some(d) = &s.description {
+                row = row.child(div().text_xs().text_color(cx.theme().muted_foreground).child(d.clone()));
+            }
+            services_section = services_section.child(row);
+        }
+        body = body.child(services_section);
+
+        // Réseau
+        let mut network = section(format!("Réseau · {}", sockets.len()), cx);
+        if sockets.is_empty() {
+            network = network.child(
+                div().text_sm().text_color(cx.theme().muted_foreground).child(
+                    "Aucune activité réseau détectée.",
+                ),
+            );
+        } else {
+            if !listens.is_empty() {
+                network = network.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Ports en écoute"));
+                for s in listens {
+                    let mut card = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_3()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(pill(format!("{} / {}", s.local_port, s.proto.to_uppercase()), cx))
+                                .child(div().text_sm().child(s.local_ip.clone()))
+                                .child(pill(
+                                    if s.proto == "udp" { "UDP lié" } else { "Écoute" }.to_string(),
+                                    cx,
+                                )),
+                        );
+                    if let Some(info) = ports::lookup(s.local_port, s.proto) {
+                        card = card.child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                            "{} — {}",
+                            info.name, info.role
+                        )));
+                    } else {
+                        card = card.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                            "Port non répertorié.",
+                        ));
+                    }
+                    network = network.child(card);
+                }
+            }
+            if !conns.is_empty() {
+                network = network.child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Connexions actives"));
+                for s in conns {
+                    let card = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_3()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(div().text_sm().child(format!(
+                                    "{} → {}:{}",
+                                    s.local_port,
+                                    s.remote_ip.as_deref().unwrap_or("?"),
+                                    s.remote_port.unwrap_or(0)
+                                )))
+                                .when_some(s.state, |this, state| {
+                                    this.child(pill(crate::model::state_fr(Some(state)).to_string(), cx))
+                                }),
+                        )
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                            report::describe_conn(s, &self.dns_cache),
+                        ));
+                    network = network.child(card);
+                }
+            }
+        }
+        body = body.child(network);
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_y_scrollbar()
+            .child(body)
+            .into_any_element()
+    }
+}
+
+fn pill(label: String, cx: &mut Context<AppView>) -> impl IntoElement {
+    div()
+        .text_xs()
+        .px_2()
+        .py_0()
+        .rounded_full()
+        .bg(cx.theme().accent)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_color(cx.theme().accent_foreground)
+        .child(label)
+}
+
+fn section(title: impl Into<SharedString>, cx: &mut Context<AppView>) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_5()
+        .bg(cx.theme().group_box)
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius)
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+}
+
+fn theme_mode(dark: bool, cx: &mut Context<AppView>) {
+    use gpui_kit::component::{Theme, ThemeMode};
+    let app: &mut gpui_kit::App = cx;
+    Theme::change(
+        if dark { ThemeMode::Dark } else { ThemeMode::Light },
+        None,
+        app,
+    );
+}
+
+impl Render for AppView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_header(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_list(cx))
+                    .child(self.render_detail(cx)),
+            )
+    }
+}

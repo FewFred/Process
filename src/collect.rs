@@ -1,0 +1,581 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, SystemTime};
+
+use sysinfo::{Pid, System};
+
+use crate::model::{FileVersion, ProcInfo, ServiceInfo, Snapshot, SocketInfo};
+
+pub fn is_admin() -> bool {
+    #[cfg(windows)]
+    {
+        unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn pwstr_to_string(p: windows::core::PWSTR) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *p.0.add(len) != 0 {
+            len += 1;
+            if len > 8192 {
+                return None;
+            }
+        }
+        let s = std::slice::from_raw_parts(p.0 as *const u16, len);
+        let s = String::from_utf16_lossy(s).trim().to_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+// ---------- TCP / UDP tables ----------
+
+fn port_be(raw: u32) -> u16 {
+    u16::from_be(raw as u16)
+}
+
+fn rows_from_buf<T: Copy>(buf: &[u8]) -> Vec<T> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+    let offset = std::mem::align_of::<T>().max(4);
+    if buf.len() < offset {
+        return Vec::new();
+    }
+    let max = (buf.len() - offset) / std::mem::size_of::<T>();
+    let n = count.min(max);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let ptr = unsafe { buf.as_ptr().add(offset + i * std::mem::size_of::<T>()) as *const T };
+        out.push(unsafe { std::ptr::read_unaligned(ptr) });
+    }
+    out
+}
+
+fn fetch_table(mut call: impl FnMut(Option<*mut c_void>, &mut u32) -> u32) -> Vec<u8> {
+    let mut size: u32 = 64 * 1024;
+    let mut buf = vec![0u8; size as usize];
+    loop {
+        let r = call(Some(buf.as_mut_ptr() as *mut c_void), &mut size);
+        if r == 0 {
+            // NO_ERROR
+            buf.truncate(size as usize);
+            return buf;
+        }
+        if r == 122 {
+            // ERROR_INSUFFICIENT_BUFFER
+            if size as usize > 64 * 1024 * 1024 {
+                return Vec::new();
+            }
+            buf = vec![0u8; size as usize];
+            continue;
+        }
+        return Vec::new();
+    }
+}
+
+fn tcp_state_name(state: u32) -> &'static str {
+    match state {
+        1 => "closed",
+        2 => "listen",
+        3 => "syn_sent",
+        4 => "syn_received",
+        5 => "established",
+        6 => "fin_wait1",
+        7 => "fin_wait2",
+        8 => "close_wait",
+        9 => "closing",
+        10 => "last_ack",
+        11 => "time_wait",
+        12 => "closed",
+        _ => "closed",
+    }
+}
+
+#[cfg(windows)]
+fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+
+    // TCP v4
+    {
+        let buf = fetch_table(|p, size| unsafe {
+            GetExtendedTcpTable(p, size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0)
+        });
+        if buf.is_empty() && !errors.is_empty() {}
+        for r in rows_from_buf::<MIB_TCPROW_OWNER_PID>(&buf) {
+            let listen = r.dwState == 2;
+            out.push(SocketInfo {
+                pid: r.dwOwningPid,
+                proto: "tcp",
+                local_ip: Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes()).to_string(),
+                local_port: port_be(r.dwLocalPort),
+                remote_ip: (!listen)
+                    .then(|| Ipv4Addr::from(r.dwRemoteAddr.to_ne_bytes()).to_string()),
+                remote_port: (!listen).then(|| port_be(r.dwRemotePort)),
+                state: Some(tcp_state_name(r.dwState)),
+                is_listen: listen,
+            });
+        }
+    }
+    // TCP v6
+    {
+        let buf = fetch_table(|p, size| unsafe {
+            GetExtendedTcpTable(
+                p,
+                size,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        });
+        for r in rows_from_buf::<MIB_TCP6ROW_OWNER_PID>(&buf) {
+            let listen = r.dwState == 2;
+            out.push(SocketInfo {
+                pid: r.dwOwningPid,
+                proto: "tcp",
+                local_ip: Ipv6Addr::from(r.ucLocalAddr).to_string(),
+                local_port: port_be(r.dwLocalPort),
+                remote_ip: (!listen).then(|| Ipv6Addr::from(r.ucRemoteAddr).to_string()),
+                remote_port: (!listen).then(|| port_be(r.dwRemotePort)),
+                state: Some(tcp_state_name(r.dwState)),
+                is_listen: listen,
+            });
+        }
+    }
+    // UDP v4
+    {
+        let buf = fetch_table(|p, size| unsafe {
+            GetExtendedUdpTable(p, size, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        });
+        for r in rows_from_buf::<MIB_UDPROW_OWNER_PID>(&buf) {
+            out.push(SocketInfo {
+                pid: r.dwOwningPid,
+                proto: "udp",
+                local_ip: Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes()).to_string(),
+                local_port: port_be(r.dwLocalPort),
+                remote_ip: None,
+                remote_port: None,
+                state: None,
+                is_listen: true,
+            });
+        }
+    }
+    // UDP v6
+    {
+        let buf = fetch_table(|p, size| unsafe {
+            GetExtendedUdpTable(p, size, false, AF_INET6.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        });
+        for r in rows_from_buf::<MIB_UDP6ROW_OWNER_PID>(&buf) {
+            out.push(SocketInfo {
+                pid: r.dwOwningPid,
+                proto: "udp",
+                local_ip: Ipv6Addr::from(r.ucLocalAddr).to_string(),
+                local_port: port_be(r.dwLocalPort),
+                remote_ip: None,
+                remote_port: None,
+                state: None,
+                is_listen: true,
+            });
+        }
+    }
+    let _ = &mut errors;
+    (out, errors)
+}
+
+#[cfg(not(windows))]
+fn collect_sockets() -> (Vec<SocketInfo>, Vec<String>) {
+    (Vec::new(), Vec::new())
+}
+
+// ---------- Services ----------
+
+fn state_fr(code: u32) -> String {
+    match code {
+        1 => "Arrêté".to_owned(),
+        2 => "Démarrage en cours".to_owned(),
+        3 => "Arrêt en cours".to_owned(),
+        4 => "En cours d'exécution".to_owned(),
+        5 => "Reprise en cours".to_owned(),
+        6 => "Pause en cours".to_owned(),
+        7 => "En pause".to_owned(),
+        _ => "Inconnu".to_owned(),
+    }
+}
+
+fn query_description(h: windows::Win32::System::Services::SC_HANDLE, name: &str) -> Option<String> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenServiceW, QueryServiceConfig2W, SERVICE_CONFIG_DESCRIPTION,
+        SERVICE_DESCRIPTIONW, SERVICE_QUERY_CONFIG,
+    };
+    // h is SCM handle here; need OpenServiceW on it.
+    let w = wide(name);
+    let svc =
+        unsafe { OpenServiceW(h, windows::core::PCWSTR(w.as_ptr()), SERVICE_QUERY_CONFIG) }.ok()?;
+    let mut needed = 0u32;
+    let _ = unsafe { QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, None, &mut needed) };
+    if needed == 0 {
+        let _ = unsafe { CloseServiceHandle(svc) };
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let r = unsafe {
+        QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, Some(&mut buf), &mut needed)
+    };
+    let _ = unsafe { CloseServiceHandle(svc) };
+    r.ok()?;
+    let desc = unsafe { &*(buf.as_ptr() as *const SERVICE_DESCRIPTIONW) };
+    pwstr_to_string(desc.lpDescription)
+}
+
+#[cfg(windows)]
+fn collect_services(cache: &mut HashMap<String, Option<String>>) -> HashMap<u32, Vec<ServiceInfo>> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, SC_ENUM_PROCESS_INFO,
+        SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_STATE_ALL, SERVICE_WIN32,
+    };
+    let scm = match unsafe {
+        OpenSCManagerW(
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => return HashMap::new(),
+    };
+    let mut out: HashMap<u32, Vec<ServiceInfo>> = HashMap::new();
+    let mut buf: Vec<u8> = vec![0; 256 * 1024];
+    let mut resume = 0u32;
+    loop {
+        let (mut needed, mut count) = (0u32, 0u32);
+        let r = unsafe {
+            EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(&mut buf),
+                &mut needed,
+                &mut count,
+                Some(&mut resume),
+                windows::core::PCWSTR::null(),
+            )
+        };
+        let n = count as usize;
+        let size =
+            std::mem::size_of::<windows::Win32::System::Services::ENUM_SERVICE_STATUS_PROCESSW>();
+        let max = buf.len() / size;
+        for i in 0..n.min(max) {
+            let e = unsafe {
+                &*(buf.as_ptr().add(i * size)
+                    as *const windows::Win32::System::Services::ENUM_SERVICE_STATUS_PROCESSW)
+            };
+            let name = pwstr_to_string(e.lpServiceName).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let display = pwstr_to_string(e.lpDisplayName).unwrap_or_else(|| name.clone());
+            let pid = e.ServiceStatusProcess.dwProcessId;
+            if pid == 0 {
+                continue; // not running: not hosted in a PID
+            }
+            let description = if let Some(cached) = cache.get(&name) {
+                cached.clone()
+            } else {
+                let d = query_description(scm, &name);
+                cache.insert(name.clone(), d.clone());
+                d
+            };
+            out.entry(pid).or_default().push(ServiceInfo {
+                name,
+                display_name: display,
+                description,
+                state: state_fr(e.ServiceStatusProcess.dwCurrentState.0),
+                pid,
+            });
+        }
+        match r {
+            Ok(()) => break,
+            Err(err) if err.code() == windows::Win32::Foundation::ERROR_MORE_DATA.to_hresult() => {
+                if needed as usize <= buf.len() {
+                    buf.resize(buf.len().saturating_mul(2).max(needed as usize + 4096), 0);
+                } else {
+                    buf.resize(needed as usize + 4096, 0);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = unsafe { CloseServiceHandle(scm) };
+    for v in out.values_mut() {
+        v.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+        });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn collect_services(
+    _cache: &mut HashMap<String, Option<String>>,
+) -> HashMap<u32, Vec<ServiceInfo>> {
+    HashMap::new()
+}
+
+// ---------- File version ----------
+
+fn ver_query_string(block: *const c_void, subblock: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::VerQueryValueW;
+    let w = wide(subblock);
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut len: u32 = 0;
+    let ok =
+        unsafe { VerQueryValueW(block, windows::core::PCWSTR(w.as_ptr()), &mut ptr, &mut len) };
+    if !ok.as_bool() || ptr.is_null() || len < 2 {
+        return None;
+    }
+    let count = (len / 2) as usize;
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, count) };
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(count);
+    let s = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub fn file_version(path: &Path) -> FileVersion {
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        FileVersion::default()
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
+        let Some(p) = path.to_str() else {
+            return FileVersion::default();
+        };
+        let w = wide(p);
+        let size = unsafe { GetFileVersionInfoSizeW(windows::core::PCWSTR(w.as_ptr()), None) };
+        if size == 0 {
+            return FileVersion::default();
+        }
+        let mut buf = vec![0u8; size as usize];
+        if unsafe {
+            GetFileVersionInfoW(
+                windows::core::PCWSTR(w.as_ptr()),
+                None,
+                size,
+                buf.as_mut_ptr() as *mut c_void,
+            )
+        }
+        .is_err()
+        {
+            return FileVersion::default();
+        }
+        let block = buf.as_ptr() as *const c_void;
+        // Translation pairs: first entry is (lang, codepage).
+        let mut prefixes: Vec<String> = Vec::new();
+        {
+            use windows::Win32::Storage::FileSystem::VerQueryValueW;
+            let sub = wide("\\VarFileInfo\\Translation");
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let mut len: u32 = 0;
+            if unsafe {
+                VerQueryValueW(
+                    block,
+                    windows::core::PCWSTR(sub.as_ptr()),
+                    &mut ptr,
+                    &mut len,
+                )
+            }
+            .as_bool()
+                && !ptr.is_null()
+                && len >= 4
+            {
+                let words =
+                    unsafe { std::slice::from_raw_parts(ptr as *const u16, (len / 2) as usize) };
+                for pair in words.chunks_exact(2) {
+                    prefixes.push(format!(
+                        "\\StringFileInfo\\{:04x}{:04x}\\",
+                        pair[0], pair[1]
+                    ));
+                }
+            }
+        }
+        if prefixes.is_empty() {
+            prefixes.push("\\StringFileInfo\\040904b0\\".to_owned()); // en-US
+            prefixes.push("\\StringFileInfo\\040c04b0\\".to_owned()); // fr-FR
+        }
+        let get = |key: &str| -> Option<String> {
+            for p in &prefixes {
+                if let Some(v) = ver_query_string(block, &format!("{p}{key}")) {
+                    return Some(v);
+                }
+            }
+            None
+        };
+        FileVersion {
+            company: get("CompanyName"),
+            description: get("FileDescription"),
+            product: get("ProductName"),
+            version: get("FileVersion"),
+        }
+    }
+}
+
+// ---------- Actions ----------
+
+pub fn terminate_process(pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }
+            .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let r = unsafe { TerminateProcess(h, 1) };
+        let _ = unsafe { CloseHandle(h) };
+        r.map_err(|e| format!("TerminateProcess({pid}): {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Err("non-Windows".to_owned())
+    }
+}
+
+pub fn open_file_location(path: &Path) {
+    // explorer /select, needs the argument as a single string.
+    let _ = std::process::Command::new("explorer")
+        .arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
+}
+
+// ---------- Worker ----------
+
+pub struct Worker {
+    pub paused: std::sync::Arc<AtomicBool>,
+}
+
+pub fn spawn_worker() -> (Worker, Receiver<Snapshot>) {
+    let (tx, rx): (Sender<Snapshot>, Receiver<Snapshot>) = mpsc::channel();
+    let paused = std::sync::Arc::new(AtomicBool::new(false));
+    let paused_w = paused.clone();
+    std::thread::spawn(move || {
+        let mut sys = System::new_all();
+        let mut svc_cache: HashMap<String, Option<String>> = HashMap::new();
+        loop {
+            // Wait 2 s in slices so Pause takes effect promptly.
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
+                if paused_w.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            if paused_w.load(Ordering::Relaxed) {
+                continue;
+            }
+            sys.refresh_all();
+            let (sockets, mut errors) = collect_sockets();
+            let services = collect_services(&mut svc_cache);
+            let mut by_pid_listen: HashMap<u32, usize> = HashMap::new();
+            let mut by_pid_conn: HashMap<u32, usize> = HashMap::new();
+            for s in &sockets {
+                if s.is_listen {
+                    *by_pid_listen.entry(s.pid).or_default() += 1;
+                } else {
+                    *by_pid_conn.entry(s.pid).or_default() += 1;
+                }
+            }
+            let mut processes: Vec<ProcInfo> = sys
+                .processes()
+                .values()
+                .map(|p| {
+                    let exe: Option<PathBuf> = p.exe().map(Path::to_path_buf);
+                    let ppid: Option<u32> = p.parent().map(|v| v.as_u32());
+                    let denied = exe.is_none() && p.pid().as_u32() != 0 && p.pid().as_u32() != 4;
+                    ProcInfo {
+                        pid: p.pid().as_u32(),
+                        ppid,
+                        name: p.name().to_string_lossy().into_owned(),
+                        exe,
+                        cmd: p
+                            .cmd()
+                            .iter()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .collect(),
+                        cpu: p.cpu_usage(),
+                        memory: p.memory(),
+                        virtual_memory: p.virtual_memory(),
+                        accumulated_cpu_time: p.accumulated_cpu_time(),
+                        run_time: p.run_time(),
+                        start_time: p.start_time(),
+                        disk_read: p.disk_usage().total_read_bytes,
+                        disk_written: p.disk_usage().total_written_bytes,
+                        user_id: p.user_id().map(|u| format!("{u:?}")),
+                        session_id: p.session_id().map(|v| v.as_u32()),
+                        environ: p
+                            .environ()
+                            .iter()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .collect(),
+                        access_denied: denied,
+                        listen_count: by_pid_listen.get(&p.pid().as_u32()).copied().unwrap_or(0),
+                        conn_count: by_pid_conn.get(&p.pid().as_u32()).copied().unwrap_or(0),
+                    }
+                })
+                .collect();
+            processes.sort_by_key(|p| p.pid);
+            if errors.is_empty() && !sockets.is_empty() {
+                // keep placeholder for future table errors
+            }
+            let snap = Snapshot {
+                taken_at: SystemTime::now(),
+                processes,
+                sockets,
+                services,
+                is_admin: is_admin(),
+                errors: std::mem::take(&mut errors),
+            };
+            if tx.send(snap).is_err() {
+                break;
+            }
+        }
+    });
+    (Worker { paused }, rx)
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Pid) {}
