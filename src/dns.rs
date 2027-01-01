@@ -112,6 +112,14 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn probe_reverse_lookup_v6() {
+        let r = reverse_lookup("2001:4860:4860::8888".parse().unwrap());
+        println!("2001:4860:4860::8888 -> {r:?}");
+        assert!(r.is_some());
+    }
+
+    #[test]
+    #[ignore]
     fn probe_reverse_lookup() {
         let r = reverse_lookup("8.8.8.8".parse().unwrap());
         println!("8.8.8.8 -> {r:?}");

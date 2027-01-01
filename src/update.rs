@@ -227,6 +227,16 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn probe_download_asset() {
+        let url =
+            "https://github.com/FewFred/Process/releases/download/v0.6.2/process-inspector.exe";
+        let data = download(url).expect("téléchargement");
+        assert!(data.len() > 1_000_000, "asset trop petit: {}", data.len());
+        println!("téléchargé {} octets depuis {}", data.len(), url);
+    }
+
+    #[test]
+    #[ignore]
     fn probe_check_latest() {
         match check_latest() {
             UpdateResult::UpToDate => println!("à jour"),

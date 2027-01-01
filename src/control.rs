@@ -300,4 +300,29 @@ mod tests {
         assert!(!d.contains(&5));
         assert!(descendants(3, &pairs).is_empty());
     }
+    #[test]
+    #[ignore]
+    fn probe_control_self() {
+        let pid = std::process::id();
+        set_affinity_all(pid).expect("set_affinity_all sur self");
+        set_priority(pid, 0x20).expect("set_priority NORMAL sur self");
+        set_priority(pid, 0x80).expect("set_priority HIGH sur self");
+        set_priority(pid, 0x20).expect("retour NORMAL");
+        println!("contrôle self OK (pid {pid})");
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_terminate_tree_own_child() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 30 127.0.0.1"])
+            .spawn()
+            .expect("spawn cmd");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let killed = terminate_tree(pid, &[(pid, Some(std::process::id()))]);
+        assert!(killed >= 1, "terminate_tree a tué {killed}");
+        let _ = child.wait();
+        println!("terminate_tree OK: {killed} processus (pid {pid})");
+    }
 }
